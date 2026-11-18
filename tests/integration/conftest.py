@@ -1,0 +1,67 @@
+from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
+from testcontainers.community.postgres import PostgresContainer
+from testcontainers.community.redis import RedisContainer
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def alembic_config(database_url: str) -> Config:
+    config = Config(str(PROJECT_ROOT / "alembic.ini"))
+    config.set_main_option("script_location", str(PROJECT_ROOT / "migrations"))
+    config.set_main_option("sqlalchemy.url", database_url)
+    config.attributes["configure_logger"] = False
+    return config
+
+
+@pytest.fixture(scope="session")
+def postgres() -> Iterator[PostgresContainer]:
+    with PostgresContainer("pgvector/pgvector:pg16", driver="asyncpg") as container:
+        yield container
+
+
+@pytest.fixture(scope="session")
+def database_url(postgres: PostgresContainer) -> str:
+    url = postgres.get_connection_url()
+    command.upgrade(alembic_config(url), "head")
+    return url
+
+
+@pytest.fixture
+def empty_database_url(postgres: PostgresContainer, request: pytest.FixtureRequest) -> str:
+    name = f"scratch_{request.node.name}".lower()[:63]
+    create = f'CREATE DATABASE "{name}"'
+    result = postgres.exec(["psql", "-U", postgres.username, "-d", postgres.dbname, "-c", create])
+    assert result.exit_code == 0, result.output
+    return postgres.get_connection_url().rsplit("/", 1)[0] + f"/{name}"
+
+
+@pytest.fixture(scope="session")
+def redis_url() -> Iterator[str]:
+    with RedisContainer("redis:7-alpine") as redis:
+        host = redis.get_container_host_ip()
+        port = redis.get_exposed_port(6379)
+        yield f"redis://{host}:{port}/0"
+
+
+@pytest.fixture(scope="session")
+async def db_engine(database_url: str) -> AsyncIterator[AsyncEngine]:
+    engine = create_async_engine(database_url)
+    yield engine
+    await engine.dispose()
+
+
+@pytest.fixture
+async def session(db_engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
+    async with db_engine.connect() as connection:
+        transaction = await connection.begin()
+        async with AsyncSession(
+            bind=connection, join_transaction_mode="create_savepoint", expire_on_commit=False
+        ) as session:
+            yield session
+        await transaction.rollback()
