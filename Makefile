@@ -2,7 +2,7 @@ UV ?= uv
 RUN := $(UV) run python -m
 
 .DEFAULT_GOAL := help
-.PHONY: help install up down reset logs migrate api lint format test test-unit test-integration chaos load evals
+.PHONY: help install up down reset logs migrate api relay lint format test test-unit test-integration chaos load evals
 
 help:
 	@printf '  %-18s %s\n' \
@@ -13,6 +13,7 @@ help:
 		logs "follow container logs" \
 		migrate "apply database migrations" \
 		api "run the API on port 8000 with reload" \
+		relay "run the outbox relay (outbox table -> Redis)" \
 		lint "ruff, format check, mypy" \
 		format "auto-format and auto-fix" \
 		test "all tests" \
@@ -40,6 +41,9 @@ migrate:
 
 api:
 	$(RUN) uvicorn api.main:app --reload --port 8000
+
+relay:
+	$(RUN) engine.relay
 
 lint:
 	$(RUN) ruff check .

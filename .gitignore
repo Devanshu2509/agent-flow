@@ -27,3 +27,6 @@ Thumbs.db
 .idea/
 .vscode/
 CLAUDE.md
+README.md
+
+docs/architecture.md
