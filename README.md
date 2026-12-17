@@ -65,7 +65,6 @@ Python 3.12, FastAPI, SQLAlchemy 2 (async), PostgreSQL 16 with pgvector, Redis 7
 Alembic, pytest with Testcontainers, and GitHub Actions. Later phases add a Next.js dashboard,
 OpenTelemetry, Prometheus, Grafana, k6, and Terraform on AWS.
 
-Architecture, data model and failure handling are in **[docs/architecture.md](docs/architecture.md)**.
 Design decisions are recorded in [docs/decisions/](docs/decisions/).
 
 ## Getting started
@@ -86,7 +85,7 @@ credentials. Postgres is on port 5433 by default.
 | Phase | Scope | Status |
 |---|---|---|
 | 0 | Project setup, schema, API skeleton, tests, CI | ✅ Done |
-| 1 | Execution engine: event store ✅, outbox relay ✅, workers with leases, crash recovery, retries | 🚧 In progress |
+| 1 | Execution engine: event store ✅, outbox relay ✅, workers with leases ✅, crash recovery, retries | 🚧 In progress |
 | 2 | Agents and tools: LLM gateway, agent loop, idempotent tools, RAG | Planned |
 | 3 | Human approvals, full API with live updates, dashboard | Planned |
 | 4 | Tracing, metrics, rate limits, evals in CI, load testing | Planned |
