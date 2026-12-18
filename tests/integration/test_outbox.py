@@ -1,7 +1,6 @@
 import asyncio
-import json
 import uuid
-from typing import cast
+from datetime import timedelta
 
 import pytest
 from redis.asyncio import Redis
@@ -13,6 +12,7 @@ from engine.connections import SessionFactory
 from engine.db import OutboxMessage
 from engine.outbox import enqueue, publish_pending
 from engine.relay import run_relay
+from tests.integration.helpers import stream_fields, stream_payloads
 
 UNREACHABLE_REDIS = "redis://127.0.0.1:1/0"
 
@@ -22,15 +22,6 @@ async def unpublished(session: AsyncSession) -> list[int]:
         select(OutboxMessage.id).where(OutboxMessage.published_at.is_(None))
     )
     return list(rows)
-
-
-async def stream_fields(redis: Redis, stream: str) -> list[dict[str, str]]:
-    entries = cast(list[tuple[str, dict[str, str]]], await redis.xrange(stream))
-    return [fields for _, fields in entries]
-
-
-async def stream_payloads(redis: Redis, stream: str) -> list[dict[str, object]]:
-    return [json.loads(fields["payload"]) for fields in await stream_fields(redis, stream)]
 
 
 async def test_pending_messages_are_published_in_order(session: AsyncSession, redis: Redis) -> None:
@@ -155,3 +146,12 @@ async def test_relay_keeps_running_while_redis_is_down(
     async with sessions() as recovery, recovery.begin():
         assert await publish_pending(recovery, redis) == 1
     assert await stream_payloads(redis, stream) == [{"run_id": "r1"}]
+
+
+async def test_delayed_messages_wait_until_due(session: AsyncSession, redis: Redis) -> None:
+    enqueue(session, "agentflow:later", {"n": 1}, delay=timedelta(hours=1))
+    enqueue(session, "agentflow:later", {"n": 2})
+    await session.flush()
+
+    assert await publish_pending(session, redis) == 1
+    assert await stream_payloads(redis, "agentflow:later") == [{"n": 2}]

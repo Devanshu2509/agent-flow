@@ -1,4 +1,5 @@
 import json
+from datetime import timedelta
 
 from redis.asyncio import Redis
 from sqlalchemy import func, select, update
@@ -8,17 +9,23 @@ from engine.db import OutboxMessage
 from engine.events import Json
 
 STEPS_STREAM = "agentflow:steps"
+DLQ_STREAM = "agentflow:dlq"
 
 
-def enqueue(session: AsyncSession, stream: str, payload: Json) -> None:
-    session.add(OutboxMessage(stream=stream, payload=payload))
+def enqueue(
+    session: AsyncSession, stream: str, payload: Json, delay: timedelta | None = None
+) -> None:
+    message = OutboxMessage(stream=stream, payload=payload)
+    if delay:
+        message.available_at = func.now() + delay
+    session.add(message)
 
 
 async def publish_pending(session: AsyncSession, redis: Redis, limit: int = 100) -> int:
     rows = (
         await session.execute(
             select(OutboxMessage.id, OutboxMessage.stream, OutboxMessage.payload)
-            .where(OutboxMessage.published_at.is_(None))
+            .where(OutboxMessage.published_at.is_(None), OutboxMessage.available_at <= func.now())
             .order_by(OutboxMessage.id)
             .limit(limit)
             .with_for_update(skip_locked=True)

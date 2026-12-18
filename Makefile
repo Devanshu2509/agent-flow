@@ -2,7 +2,7 @@ UV ?= uv
 RUN := $(UV) run python -m
 
 .DEFAULT_GOAL := help
-.PHONY: help install up down reset logs migrate api relay lint format test test-unit test-integration chaos load evals
+.PHONY: help install up down reset logs migrate api relay reaper lint format test test-unit test-integration chaos load evals
 
 help:
 	@printf '  %-18s %s\n' \
@@ -14,6 +14,7 @@ help:
 		migrate "apply database migrations" \
 		api "run the API on port 8000 with reload" \
 		relay "run the outbox relay (outbox table -> Redis)" \
+		reaper "requeue runs whose worker died or whose message got lost" \
 		lint "ruff, format check, mypy" \
 		format "auto-format and auto-fix" \
 		test "all tests" \
@@ -44,6 +45,9 @@ api:
 
 relay:
 	$(RUN) engine.relay
+
+reaper:
+	$(RUN) engine.reaper
 
 lint:
 	$(RUN) ruff check .

@@ -85,7 +85,7 @@ credentials. Postgres is on port 5433 by default.
 | Phase | Scope | Status |
 |---|---|---|
 | 0 | Project setup, schema, API skeleton, tests, CI | ✅ Done |
-| 1 | Execution engine: event store ✅, outbox relay ✅, workers with leases ✅, crash recovery, retries | 🚧 In progress |
+| 1 | Execution engine: event store ✅, outbox relay ✅, workers with leases ✅, crash recovery ✅, retries ✅ | 🚧 In progress |
 | 2 | Agents and tools: LLM gateway, agent loop, idempotent tools, RAG | Planned |
 | 3 | Human approvals, full API with live updates, dashboard | Planned |
 | 4 | Tracing, metrics, rate limits, evals in CI, load testing | Planned |

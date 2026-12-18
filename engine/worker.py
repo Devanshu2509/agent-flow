@@ -20,8 +20,9 @@ from engine.connections import SessionFactory
 from engine.db import Run
 from engine.events import ConcurrencyError, EventType, Json, NewEvent, RecordedEvent
 from engine.leases import LeaseLost
-from engine.outbox import STEPS_STREAM
+from engine.outbox import DLQ_STREAM, STEPS_STREAM, enqueue
 from engine.relay import wait_or_stop
+from engine.retries import RetryPolicy
 from engine.runs import schedule_step
 from engine.state import RunState, replay
 
@@ -45,6 +46,10 @@ class WorkerConfig:
     heartbeat_seconds: float = 10.0
     block_ms: int = 1000
     max_backoff_seconds: float = 5.0
+    step_timeout_seconds: float = 300.0
+    retry: RetryPolicy = field(default_factory=RetryPolicy)
+    claim_idle_ms: int = 60_000
+    claim_every_seconds: float = 15.0
 
 
 @dataclass(frozen=True)
@@ -52,6 +57,10 @@ class StepMessage:
     message_id: str
     run_id: uuid.UUID
     step_id: str
+    attempt: int = 1
+
+
+Entries = list[tuple[str, dict[str, str]]]
 
 
 def worker_name() -> str:
@@ -83,6 +92,7 @@ class Worker:
         self.name = name or worker_name()
         self.config = config or WorkerConfig()
         self.stream = stream
+        self.next_claim = 0.0
 
     async def run(self, stop: asyncio.Event) -> None:
         await ensure_group(self.redis, self.stream)
@@ -101,17 +111,42 @@ class Worker:
             failures = 0
 
     async def read(self) -> StepMessage | None:
+        loop = asyncio.get_running_loop()
+        if loop.time() >= self.next_claim:
+            claimed = await self.claim_stale()
+            if claimed:
+                return claimed
+            self.next_claim = loop.time() + self.config.claim_every_seconds
+
         response = await self.redis.xreadgroup(
             GROUP, self.name, {self.stream: ">"}, count=1, block=self.config.block_ms
         )
-        entries = cast(list[tuple[str, list[tuple[str, dict[str, str]]]]], response or [])
-        for _, messages in entries:
-            for message_id, fields in messages:
-                try:
-                    return parse(message_id, fields)
-                except (KeyError, ValueError):
-                    log.error("dropping malformed step message %s: %r", message_id, fields)
-                    await self.ack(message_id)
+        streams = cast(list[tuple[str, Entries]], response or [])
+        for _, entries in streams:
+            return await self.first_valid(entries)
+        return None
+
+    async def claim_stale(self) -> StepMessage | None:
+        response = await self.redis.xautoclaim(
+            self.stream,
+            GROUP,
+            self.name,
+            min_idle_time=self.config.claim_idle_ms,
+            start_id="0-0",
+            count=1,
+        )
+        entries = cast(Entries, response[1])
+        if entries:
+            log.info("claimed stale message %s from a dead or stuck worker", entries[0][0])
+        return await self.first_valid(entries)
+
+    async def first_valid(self, entries: Entries) -> StepMessage | None:
+        for message_id, fields in entries:
+            try:
+                return parse(message_id, fields)
+            except (KeyError, ValueError, TypeError):
+                log.error("dropping malformed step message %s: %r", message_id, fields)
+                await self.ack(message_id)
         return None
 
     async def handle(self, message: StepMessage) -> None:
@@ -136,7 +171,11 @@ class Worker:
         async with self.sessions() as session:
             state = replay(message.run_id, await events.load(session, message.run_id))
 
-        if state.finished or state.current_step != message.step_id:
+        if (
+            state.finished
+            or state.current_step != message.step_id
+            or state.attempt != message.attempt
+        ):
             await self.release(message.run_id)
             return
 
@@ -144,28 +183,27 @@ class Worker:
             started = await self.commit(
                 session,
                 state,
-                [NewEvent(EventType.STEP_STARTED, {"step_id": message.step_id})],
+                [
+                    NewEvent(
+                        EventType.STEP_STARTED,
+                        {"step_id": message.step_id, "attempt": message.attempt},
+                    )
+                ],
                 status="running",
                 current_step=message.step_id,
             )
         for event in started:
             state.apply(event)
 
+        step = asyncio.wait_for(
+            self.runner(state, message.step_id), self.config.step_timeout_seconds
+        )
         try:
-            result = await self.with_heartbeat(message.run_id, self.runner(state, message.step_id))
+            result = await self.with_heartbeat(message.run_id, step)
         except LeaseLost:
             raise
         except Exception as error:
-            log.exception("step %s of run %s failed", message.step_id, message.run_id)
-            reason = f"{type(error).__name__}: {error}"
-            await self.finish(
-                state,
-                [
-                    NewEvent(EventType.STEP_FAILED, {"step_id": message.step_id, "error": reason}),
-                    NewEvent(EventType.RUN_FAILED, {"error": reason}),
-                ],
-                status="failed",
-            )
+            await self.fail(state, message, error)
             return
 
         completed = NewEvent(
@@ -193,9 +231,51 @@ class Worker:
                     release=True,
                 )
 
-    async def finish(self, state: RunState, new_events: list[NewEvent], status: str) -> None:
+    async def fail(self, state: RunState, message: StepMessage, error: Exception) -> None:
+        policy = self.config.retry
+        retry = policy.should_retry(message.attempt, error)
+        reason = f"{type(error).__name__}: {error}"
+        log.warning(
+            "step %s of run %s failed on attempt %d (%s)%s",
+            message.step_id,
+            message.run_id,
+            message.attempt,
+            reason,
+            ", retrying" if retry else "",
+            exc_info=not retry,
+        )
+        failed = NewEvent(
+            EventType.STEP_FAILED,
+            {
+                "step_id": message.step_id,
+                "attempt": message.attempt,
+                "error": reason,
+                "will_retry": retry,
+            },
+        )
         async with self.sessions() as session, session.begin():
-            await self.commit(session, state, new_events, status=status, release=True)
+            if retry:
+                scheduled = schedule_step(
+                    session,
+                    message.run_id,
+                    message.step_id,
+                    message.attempt + 1,
+                    policy.delay(message.attempt),
+                )
+                await self.commit(
+                    session, state, [failed, scheduled], status="running", release=True
+                )
+                return
+
+            dead = {
+                "run_id": str(message.run_id),
+                "step_id": message.step_id,
+                "attempt": message.attempt,
+                "error": reason,
+            }
+            enqueue(session, DLQ_STREAM, dead)
+            run_failed = NewEvent(EventType.RUN_FAILED, {"error": reason})
+            await self.commit(session, state, [failed, run_failed], status="failed", release=True)
 
     async def commit(
         self,
@@ -276,4 +356,5 @@ def parse(message_id: str, fields: dict[str, str]) -> StepMessage:
         message_id=message_id,
         run_id=uuid.UUID(payload["run_id"]),
         step_id=str(payload["step_id"]),
+        attempt=int(payload.get("attempt", 1)),
     )
