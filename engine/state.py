@@ -1,7 +1,7 @@
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 from engine.events import EventType, Json, RecordedEvent
 
@@ -14,8 +14,17 @@ class ReplayError(Exception):
 
 
 @dataclass
+class Recorded:
+    kind: str
+    name: str = ""
+    value: Any = None
+    done: bool = True
+
+
+@dataclass
 class RunState:
     run_id: uuid.UUID
+    workflow: str | None = None
     status: RunStatus = "pending"
     input: Json = field(default_factory=dict)
     output: Json | None = None
@@ -23,6 +32,7 @@ class RunState:
     current_step: str | None = None
     attempt: int = 0
     step_outputs: dict[str, Json] = field(default_factory=dict)
+    step_records: dict[str, list[Recorded]] = field(default_factory=dict)
     last_seq: int = 0
 
     @property
@@ -43,6 +53,7 @@ class RunState:
         match event.type:
             case EventType.RUN_CREATED:
                 self.input = payload.get("input", {})
+                self.workflow = payload.get("workflow")
             case EventType.STEP_SCHEDULED:
                 self.current_step = payload["step_id"]
                 self.attempt = payload.get("attempt", 1)
@@ -54,6 +65,17 @@ class RunState:
                 self.status = "running"
             case EventType.STEP_COMPLETED:
                 self.step_outputs[payload["step_id"]] = payload.get("output", {})
+                self.step_records.pop(payload["step_id"], None)
+            case EventType.MARKER_RECORDED:
+                self.records(payload).append(Recorded(payload["kind"], value=payload["value"]))
+            case EventType.TOOL_CALLED:
+                self.records(payload).append(Recorded("tool", payload["tool"], done=False))
+            case EventType.TOOL_RESULT:
+                records = self.records(payload)
+                if not records or records[-1].kind != "tool" or records[-1].done:
+                    raise ReplayError(f"ToolResult at seq {event.seq} has no open ToolCalled")
+                records[-1].value = payload["result"]
+                records[-1].done = True
             case EventType.STEP_FAILED:
                 self.error = payload.get("error")
             case EventType.RUN_COMPLETED:
@@ -65,10 +87,13 @@ class RunState:
                 self.error = payload.get("error")
             case EventType.RUN_CANCELLED:
                 self.status = "cancelled"
-            case EventType.LLM_CALLED | EventType.TOOL_CALLED | EventType.TOOL_RESULT:
+            case EventType.LLM_CALLED:
                 pass
 
         self.last_seq = event.seq
+
+    def records(self, payload: Json) -> list[Recorded]:
+        return self.step_records.setdefault(payload["step_id"], [])
 
 
 def replay(run_id: uuid.UUID, events: Iterable[RecordedEvent]) -> RunState:

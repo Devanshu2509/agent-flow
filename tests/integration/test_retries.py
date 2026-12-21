@@ -9,14 +9,15 @@ from engine.connections import SessionFactory
 from engine.events import EventType, RecordedEvent
 from engine.outbox import DLQ_STREAM, STEPS_STREAM
 from engine.retries import PermanentError, RetryPolicy
-from engine.state import RunState
-from engine.worker import StepResult, Worker, WorkerConfig
+from engine.worker import Worker, WorkerConfig
+from engine.workflow import StepContext, StepResult
 from tests.integration.helpers import (
     new_run,
     publish,
     relaying,
     running,
     status_is,
+    steps,
     stream_payloads,
     wait_until,
 )
@@ -44,12 +45,15 @@ async def test_flaky_step_succeeds_on_a_later_attempt(
 ) -> None:
     run_id = await new_run(sessions)
 
-    async def flaky(state: RunState, step_id: str) -> StepResult:
-        if state.attempt < 3:
+    async def flaky(ctx: StepContext) -> StepResult:
+        if ctx.attempt < 3:
             raise ConnectionError("upstream 503")
-        return StepResult(output={"attempt": state.attempt})
+        return StepResult(output={"attempt": ctx.attempt})
 
-    async with relaying(sessions, redis), running(Worker(sessions, redis, flaky, config=config())):
+    async with (
+        relaying(sessions, redis),
+        running(Worker(sessions, redis, steps(flaky), config=config())),
+    ):
         await wait_until(status_is(sessions, run_id, "completed"))
 
     history = await recorded(sessions, run_id)
@@ -67,13 +71,13 @@ async def test_exhausted_retries_fail_the_run_and_dead_letter_it(
 ) -> None:
     run_id = await new_run(sessions)
 
-    async def always_broken(state: RunState, step_id: str) -> StepResult:
+    async def always_broken(ctx: StepContext) -> StepResult:
         raise ConnectionError("still down")
 
     async def dead_lettered() -> bool:
         return await redis.xlen(DLQ_STREAM) == 1
 
-    worker = Worker(sessions, redis, always_broken, config=config())
+    worker = Worker(sessions, redis, steps(always_broken), config=config())
     async with relaying(sessions, redis), running(worker):
         await wait_until(status_is(sessions, run_id, "failed"))
         await wait_until(dead_lettered)
@@ -91,12 +95,12 @@ async def test_exhausted_retries_fail_the_run_and_dead_letter_it(
 async def test_permanent_error_skips_retries(sessions: SessionFactory, redis: Redis) -> None:
     run_id = await new_run(sessions)
 
-    async def bad_input(state: RunState, step_id: str) -> StepResult:
+    async def bad_input(ctx: StepContext) -> StepResult:
         raise PermanentError("ticket has no body")
 
     async with (
         relaying(sessions, redis),
-        running(Worker(sessions, redis, bad_input, config=config())),
+        running(Worker(sessions, redis, steps(bad_input), config=config())),
     ):
         await wait_until(status_is(sessions, run_id, "failed"))
 
@@ -108,12 +112,12 @@ async def test_permanent_error_skips_retries(sessions: SessionFactory, redis: Re
 async def test_slow_step_times_out_and_is_retried(sessions: SessionFactory, redis: Redis) -> None:
     run_id = await new_run(sessions)
 
-    async def slow_first_time(state: RunState, step_id: str) -> StepResult:
-        if state.attempt == 1:
+    async def slow_first_time(ctx: StepContext) -> StepResult:
+        if ctx.attempt == 1:
             await asyncio.sleep(5)
         return StepResult()
 
-    worker = Worker(sessions, redis, slow_first_time, config=config(timeout=0.2))
+    worker = Worker(sessions, redis, steps(slow_first_time), config=config(timeout=0.2))
     async with relaying(sessions, redis), running(worker):
         await wait_until(status_is(sessions, run_id, "completed"))
 
@@ -125,7 +129,7 @@ async def test_old_attempt_messages_are_ignored(sessions: SessionFactory, redis:
     run_id = await new_run(sessions)
     calls = 0
 
-    async def fails(state: RunState, step_id: str) -> StepResult:
+    async def fails(ctx: StepContext) -> StepResult:
         nonlocal calls
         calls += 1
         raise ConnectionError("try later")
@@ -134,7 +138,7 @@ async def test_old_attempt_messages_are_ignored(sessions: SessionFactory, redis:
         return (await recorded(sessions, run_id))[-1].type == EventType.STEP_SCHEDULED
 
     slow_retry = RetryPolicy(max_attempts=3, base_seconds=600, max_seconds=600)
-    async with running(Worker(sessions, redis, fails, config=config(retry=slow_retry))):
+    async with running(Worker(sessions, redis, steps(fails), config=config(retry=slow_retry))):
         await publish(sessions, redis)
         await wait_until(retry_scheduled)
 

@@ -92,7 +92,12 @@ async def main() -> None:
     db = create_db_engine(settings)
     log.info("reaper started")
     try:
-        await run_reaper(create_session_factory(db), asyncio.Event())
+        await run_reaper(
+            create_session_factory(db),
+            asyncio.Event(),
+            interval_seconds=settings.reaper_interval_seconds,
+            stuck_after=timedelta(seconds=settings.stuck_after_seconds),
+        )
     finally:
         await db.dispose()
 

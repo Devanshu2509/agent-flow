@@ -14,8 +14,8 @@ from engine.events import EventType
 from engine.outbox import STEPS_STREAM
 from engine.reaper import requeue_stuck_runs, run_reaper
 from engine.runs import start_run
-from engine.state import RunState
-from engine.worker import StepResult, Worker, WorkerConfig
+from engine.worker import Worker, WorkerConfig
+from engine.workflow import StepContext, StepResult
 from tests.integration.factories import create_run
 from tests.integration.helpers import (
     history,
@@ -24,6 +24,7 @@ from tests.integration.helpers import (
     run_row,
     running,
     status_is,
+    steps,
     wait_until,
 )
 
@@ -57,8 +58,8 @@ class CrashOnFirstCall:
         self.calls = 0
         self.started = asyncio.Event()
 
-    async def __call__(self, state: RunState, step_id: str) -> StepResult:
-        if state.run_id != self.run_id:
+    async def __call__(self, ctx: StepContext) -> StepResult:
+        if ctx.run_id != self.run_id:
             return StepResult()
         self.calls += 1
         if self.calls == 1:
@@ -68,7 +69,7 @@ class CrashOnFirstCall:
 
 
 async def crash_mid_step(sessions: SessionFactory, redis: Redis, step: CrashOnFirstCall) -> None:
-    doomed = Worker(sessions, redis, step, name="doomed", config=short_lease())
+    doomed = Worker(sessions, redis, steps(step), name="doomed", config=short_lease())
     task = asyncio.create_task(doomed.run(asyncio.Event()))
     await asyncio.wait_for(step.started.wait(), 5)
     task.cancel()
@@ -83,7 +84,7 @@ async def test_unacked_message_is_claimed_after_worker_dies(
 
     async with relaying(sessions, redis):
         await crash_mid_step(sessions, redis, step)
-        survivor = Worker(sessions, redis, step, config=short_lease(claim_idle_ms=1500))
+        survivor = Worker(sessions, redis, steps(step), config=short_lease(claim_idle_ms=1500))
         async with running(survivor):
             await wait_until(status_is(sessions, run_id, "completed"))
 
@@ -101,7 +102,7 @@ async def test_reaper_requeues_run_whose_lease_expired(
     async with relaying(sessions, redis):
         await crash_mid_step(sessions, redis, step)
         await redis.delete(STEPS_STREAM)
-        survivor = Worker(sessions, redis, step, config=short_lease())
+        survivor = Worker(sessions, redis, steps(step), config=short_lease())
         async with reaping(sessions), running(survivor):
             await wait_until(status_is(sessions, run_id, "completed"))
 

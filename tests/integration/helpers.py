@@ -15,6 +15,7 @@ from engine.outbox import STEPS_STREAM, publish_pending
 from engine.relay import run_relay
 from engine.runs import start_run
 from engine.worker import GROUP, Worker, WorkerConfig
+from engine.workflow import Step, StepFn
 from tests.integration.factories import create_run
 
 FAST = WorkerConfig(lease=timedelta(seconds=30), heartbeat_seconds=0.1, block_ms=50)
@@ -94,3 +95,15 @@ async def stream_fields(redis: Redis, stream: str) -> list[dict[str, str]]:
 
 async def stream_payloads(redis: Redis, stream: str) -> list[dict[str, object]]:
     return [json.loads(fields["payload"]) for fields in await stream_fields(redis, stream)]
+
+
+class EveryStep:
+    def __init__(self, fn: StepFn) -> None:
+        self.fn = fn
+
+    def step(self, workflow: str | None, step_id: str) -> Step:
+        return Step(self.fn)
+
+
+def steps(fn: StepFn) -> EveryStep:
+    return EveryStep(fn)

@@ -38,7 +38,7 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM", "ASYNC", "RUF"]
 [tool.mypy]
 python_version = "3.12"
 strict = true
-packages = ["api", "engine", "agents", "workflows", "tests"]
+packages = ["api", "engine", "agents", "workflows", "scripts", "tests"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

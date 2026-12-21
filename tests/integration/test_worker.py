@@ -11,8 +11,8 @@ from engine.db import Run
 from engine.events import EventType
 from engine.outbox import STEPS_STREAM
 from engine.retries import RetryPolicy
-from engine.state import RunState
-from engine.worker import StepResult, Worker, WorkerConfig, ensure_group
+from engine.worker import Worker, WorkerConfig, ensure_group
+from engine.workflow import StepContext, StepResult
 from tests.integration.helpers import (
     FAST,
     history,
@@ -22,19 +22,20 @@ from tests.integration.helpers import (
     run_row,
     running,
     status_is,
+    steps,
     wait_until,
 )
 
 
-async def two_steps(state: RunState, step_id: str) -> StepResult:
-    if step_id == "a":
-        return StepResult(output={"seen": state.input["ticket"]}, next_step="b")
+async def two_steps(ctx: StepContext) -> StepResult:
+    if ctx.step_id == "a":
+        return StepResult(output={"seen": ctx.input["ticket"]}, next_step="b")
     return StepResult(output={"done": True})
 
 
 async def test_runs_steps_until_complete(sessions: SessionFactory, redis: Redis) -> None:
     run_id = await new_run(sessions)
-    worker = Worker(sessions, redis, two_steps, config=FAST)
+    worker = Worker(sessions, redis, steps(two_steps), config=FAST)
 
     async with running(worker):
         await publish(sessions, redis)
@@ -67,8 +68,8 @@ async def test_duplicate_messages_run_the_step_once(sessions: SessionFactory, re
     run_id = await new_run(sessions)
     calls: list[str] = []
 
-    async def counting(state: RunState, step_id: str) -> StepResult:
-        calls.append(step_id)
+    async def counting(ctx: StepContext) -> StepResult:
+        calls.append(ctx.step_id)
         return StepResult()
 
     message = {"payload": json.dumps({"run_id": str(run_id), "step_id": "a"})}
@@ -76,7 +77,7 @@ async def test_duplicate_messages_run_the_step_once(sessions: SessionFactory, re
     for _ in range(3):
         await redis.xadd(STEPS_STREAM, message)  # type: ignore[arg-type]
 
-    async with running(Worker(sessions, redis, counting, config=FAST)):
+    async with running(Worker(sessions, redis, steps(counting), config=FAST)):
         await wait_until(status_is(sessions, run_id, "completed"))
         await wait_until(lambda: pending_is_zero(redis))
 
@@ -97,7 +98,7 @@ async def test_skips_runs_leased_by_someone_else(sessions: SessionFactory, redis
             .values(lease_owner="other", lease_expires_at=func.now() + timedelta(minutes=5))
         )
 
-    async with running(Worker(sessions, redis, two_steps, config=FAST)):
+    async with running(Worker(sessions, redis, steps(two_steps), config=FAST)):
         await publish(sessions, redis)
         await wait_until(lambda: pending_is_zero(redis))
 
@@ -108,11 +109,11 @@ async def test_skips_runs_leased_by_someone_else(sessions: SessionFactory, redis
 async def test_failing_step_fails_the_run(sessions: SessionFactory, redis: Redis) -> None:
     run_id = await new_run(sessions)
 
-    async def broken(state: RunState, step_id: str) -> StepResult:
+    async def broken(ctx: StepContext) -> StepResult:
         raise RuntimeError("model said no")
 
     config = WorkerConfig(heartbeat_seconds=0.1, block_ms=50, retry=RetryPolicy(max_attempts=1))
-    async with running(Worker(sessions, redis, broken, config=config)):
+    async with running(Worker(sessions, redis, steps(broken), config=config)):
         await publish(sessions, redis)
         await wait_until(status_is(sessions, run_id, "failed"))
 
@@ -127,12 +128,12 @@ async def test_heartbeat_keeps_lease_during_slow_step(
     config = WorkerConfig(lease=timedelta(seconds=1), heartbeat_seconds=0.2, block_ms=50)
     started = asyncio.Event()
 
-    async def slow(state: RunState, step_id: str) -> StepResult:
+    async def slow(ctx: StepContext) -> StepResult:
         started.set()
         await asyncio.sleep(2.5)
         return StepResult()
 
-    async with running(Worker(sessions, redis, slow, config=config)):
+    async with running(Worker(sessions, redis, steps(slow), config=config)):
         await publish(sessions, redis)
         await asyncio.wait_for(started.wait(), 5)
         await asyncio.sleep(1.5)
@@ -151,13 +152,13 @@ async def test_lost_lease_stops_the_step_and_writes_nothing(
     started = asyncio.Event()
     finished = asyncio.Event()
 
-    async def slow(state: RunState, step_id: str) -> StepResult:
+    async def slow(ctx: StepContext) -> StepResult:
         started.set()
         await asyncio.sleep(5)
         finished.set()
         return StepResult()
 
-    async with running(Worker(sessions, redis, slow, config=FAST)):
+    async with running(Worker(sessions, redis, steps(slow), config=FAST)):
         await publish(sessions, redis)
         await asyncio.wait_for(started.wait(), 5)
         async with sessions() as session, session.begin():

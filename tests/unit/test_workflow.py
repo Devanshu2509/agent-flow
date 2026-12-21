@@ -1,0 +1,141 @@
+import uuid
+from datetime import UTC, datetime
+
+import pytest
+
+from engine.events import EventType, Json, NewEvent, RecordedEvent
+from engine.retries import PermanentError
+from engine.state import ReplayError, RunState
+from engine.workflow import (
+    NonDeterminismError,
+    Registry,
+    StepContext,
+    StepResult,
+    UnknownStep,
+    Workflow,
+)
+
+NOW = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+def started_run() -> RunState:
+    state = RunState(run_id=uuid.uuid4())
+    opening: list[tuple[EventType, Json]] = [
+        (EventType.RUN_CREATED, {"input": {}, "workflow": "demo"}),
+        (EventType.STEP_SCHEDULED, {"step_id": "a", "attempt": 1}),
+        (EventType.STEP_STARTED, {"step_id": "a", "attempt": 1}),
+    ]
+    for type, payload in opening:
+        apply(state, type, payload)
+    return state
+
+
+def apply(state: RunState, type: EventType, payload: Json) -> None:
+    state.apply(RecordedEvent(state.run_id, state.last_seq + 1, type, payload, NOW))
+
+
+class ToolLog:
+    def __init__(self, fail: bool = False) -> None:
+        self.keys: list[str] = []
+        self.fail = fail
+
+    async def __call__(self, args: Json, idempotency_key: str) -> Json:
+        self.keys.append(idempotency_key)
+        if self.fail:
+            raise ConnectionError("mail server down")
+        return {"sent_to": args["to"]}
+
+
+def context(state: RunState, tool: ToolLog | None = None) -> StepContext:
+    async def record(new_events: list[NewEvent]) -> None:
+        for event in new_events:
+            apply(state, event.type, event.payload)
+
+    return StepContext(state, "a", record, {"send_email": tool or ToolLog()})
+
+
+async def test_now_and_uuid_are_the_same_on_rerun() -> None:
+    state = started_run()
+    first = context(state)
+    first_values = (await first.now(), await first.uuid())
+
+    second = context(state)
+    assert (await second.now(), await second.uuid()) == first_values
+    assert state.last_seq == 5
+
+
+async def test_finished_tool_call_is_not_repeated() -> None:
+    state = started_run()
+    tool = ToolLog()
+    assert await context(state, tool).call_tool("send_email", {"to": "a@x.io"}) == {
+        "sent_to": "a@x.io"
+    }
+
+    again = await context(state, tool).call_tool("send_email", {"to": "a@x.io"})
+
+    assert again == {"sent_to": "a@x.io"}
+    assert len(tool.keys) == 1
+
+
+async def test_unfinished_tool_call_is_retried_with_the_same_key() -> None:
+    state = started_run()
+    broken = ToolLog(fail=True)
+    with pytest.raises(ConnectionError):
+        await context(state, broken).call_tool("send_email", {"to": "a@x.io"})
+
+    working = ToolLog()
+    await context(state, working).call_tool("send_email", {"to": "a@x.io"})
+
+    assert broken.keys == working.keys
+    types = [record.kind for record in state.step_records["a"]]
+    assert types == ["tool"]
+
+
+async def test_changing_the_order_of_calls_is_caught() -> None:
+    state = started_run()
+    await context(state).uuid()
+
+    with pytest.raises(NonDeterminismError):
+        await context(state).now()
+
+
+async def test_records_are_cleared_when_the_step_completes() -> None:
+    state = started_run()
+    await context(state).uuid()
+    apply(state, EventType.STEP_COMPLETED, {"step_id": "a", "output": {}})
+
+    assert "a" not in state.step_records
+
+
+def test_tool_result_without_a_call_is_rejected() -> None:
+    state = started_run()
+
+    with pytest.raises(ReplayError):
+        apply(state, EventType.TOOL_RESULT, {"step_id": "a", "tool": "x", "result": {}})
+
+
+async def noop(ctx: StepContext) -> StepResult:
+    return StepResult()
+
+
+def test_first_registered_step_is_the_entry_point() -> None:
+    flow = Workflow("demo")
+    flow.step("receive")(noop)
+    flow.step("reply")(noop)
+
+    assert flow.first_step == "receive"
+    assert flow.definition() == {"first_step": "receive", "steps": ["receive", "reply"]}
+    with pytest.raises(ValueError, match="twice"):
+        flow.step("reply")(noop)
+
+
+def test_unknown_workflows_and_steps_are_permanent_failures() -> None:
+    flow = Workflow("demo")
+    flow.step("receive")(noop)
+    registry = Registry(flow)
+
+    assert registry.step("demo", "receive").fn is noop
+    for workflow, step_id in [("other", "receive"), ("demo", "missing"), (None, "receive")]:
+        with pytest.raises(UnknownStep) as error:
+            registry.step(workflow, step_id)
+        assert isinstance(error.value, PermanentError)

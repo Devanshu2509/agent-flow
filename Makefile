@@ -2,7 +2,7 @@ UV ?= uv
 RUN := $(UV) run python -m
 
 .DEFAULT_GOAL := help
-.PHONY: help install up down reset logs migrate api relay reaper lint format test test-unit test-integration chaos load evals
+.PHONY: help install up down reset logs migrate api relay reaper worker lint format test test-unit test-integration chaos load evals
 
 help:
 	@printf '  %-18s %s\n' \
@@ -15,11 +15,13 @@ help:
 		api "run the API on port 8000 with reload" \
 		relay "run the outbox relay (outbox table -> Redis)" \
 		reaper "requeue runs whose worker died or whose message got lost" \
+		worker "run a worker for the workflows in workflows/" \
 		lint "ruff, format check, mypy" \
 		format "auto-format and auto-fix" \
 		test "all tests" \
 		test-unit "unit tests only, no Docker needed" \
-		test-integration "integration tests with Testcontainers"
+		test-integration "integration tests with Testcontainers" \
+		chaos "kill workers at random during 50 runs and check them (needs make up)"
 
 install:
 	$(UV) sync
@@ -49,6 +51,9 @@ relay:
 reaper:
 	$(RUN) engine.reaper
 
+worker:
+	$(RUN) engine.worker
+
 lint:
 	$(RUN) ruff check .
 	$(RUN) ruff format --check .
@@ -68,7 +73,7 @@ test-integration:
 	$(RUN) pytest tests/integration
 
 chaos:
-	@echo make chaos arrives in Phase 1
+	$(RUN) scripts.chaos
 
 load:
 	@echo make load arrives in Phase 4

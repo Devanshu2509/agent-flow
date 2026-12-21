@@ -5,7 +5,7 @@ import logging
 import os
 import socket
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, cast
@@ -16,7 +16,13 @@ from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from engine import events, leases
-from engine.connections import SessionFactory
+from engine.config import get_settings
+from engine.connections import (
+    SessionFactory,
+    create_db_engine,
+    create_redis,
+    create_session_factory,
+)
 from engine.db import Run
 from engine.events import ConcurrencyError, EventType, Json, NewEvent, RecordedEvent
 from engine.leases import LeaseLost
@@ -25,19 +31,11 @@ from engine.relay import wait_or_stop
 from engine.retries import RetryPolicy
 from engine.runs import schedule_step
 from engine.state import RunState, replay
+from engine.workflow import Step, StepContext, StepResult, StepSource, Tool
 
 log = logging.getLogger(__name__)
 
 GROUP = "workers"
-
-
-@dataclass(frozen=True)
-class StepResult:
-    output: Json = field(default_factory=dict)
-    next_step: str | None = None
-
-
-StepRunner = Callable[[RunState, str], Awaitable[StepResult]]
 
 
 @dataclass(frozen=True)
@@ -80,15 +78,17 @@ class Worker:
         self,
         sessions: SessionFactory,
         redis: Redis,
-        runner: StepRunner,
+        steps: StepSource,
         *,
+        tools: Mapping[str, Tool] | None = None,
         name: str | None = None,
         config: WorkerConfig | None = None,
         stream: str = STEPS_STREAM,
     ) -> None:
         self.sessions = sessions
         self.redis = redis
-        self.runner = runner
+        self.steps = steps
+        self.tools = tools or {}
         self.name = name or worker_name()
         self.config = config or WorkerConfig()
         self.stream = stream
@@ -195,15 +195,15 @@ class Worker:
         for event in started:
             state.apply(event)
 
-        step = asyncio.wait_for(
-            self.runner(state, message.step_id), self.config.step_timeout_seconds
-        )
+        retry = self.config.retry
         try:
-            result = await self.with_heartbeat(message.run_id, step)
-        except LeaseLost:
+            step = self.steps.step(state.workflow, message.step_id)
+            retry = step.retry or retry
+            result = await self.with_heartbeat(message.run_id, self.run_step(step, state))
+        except (LeaseLost, ConcurrencyError):
             raise
         except Exception as error:
-            await self.fail(state, message, error)
+            await self.fail(state, message, error, retry)
             return
 
         completed = NewEvent(
@@ -231,8 +231,20 @@ class Worker:
                     release=True,
                 )
 
-    async def fail(self, state: RunState, message: StepMessage, error: Exception) -> None:
-        policy = self.config.retry
+    async def run_step(self, step: Step, state: RunState) -> StepResult:
+        async def record(new_events: list[NewEvent]) -> None:
+            async with self.sessions() as session, session.begin():
+                recorded = await self.commit(session, state, new_events, status="running")
+            for event in recorded:
+                state.apply(event)
+
+        ctx = StepContext(state, state.current_step or "", record, self.tools)
+        timeout = step.timeout_seconds or self.config.step_timeout_seconds
+        return await asyncio.wait_for(step.fn(ctx), timeout)
+
+    async def fail(
+        self, state: RunState, message: StepMessage, error: Exception, policy: RetryPolicy
+    ) -> None:
         retry = policy.should_retry(message.attempt, error)
         reason = f"{type(error).__name__}: {error}"
         log.warning(
@@ -358,3 +370,30 @@ def parse(message_id: str, fields: dict[str, str]) -> StepMessage:
         step_id=str(payload["step_id"]),
         attempt=int(payload.get("attempt", 1)),
     )
+
+
+async def main() -> None:
+    from workflows import registry, tools
+
+    settings = get_settings()
+    logging.basicConfig(level=settings.log_level, format="%(asctime)s %(levelname)s %(message)s")
+    config = WorkerConfig(
+        lease=timedelta(seconds=settings.lease_seconds),
+        heartbeat_seconds=settings.heartbeat_seconds,
+        claim_idle_ms=int(settings.claim_idle_seconds * 1000),
+        claim_every_seconds=settings.claim_every_seconds,
+    )
+    db = create_db_engine(settings)
+    redis = create_redis(settings)
+    worker = Worker(create_session_factory(db), redis, registry, tools=tools, config=config)
+    log.info("worker %s started", worker.name)
+    try:
+        await worker.run(asyncio.Event())
+    finally:
+        await redis.aclose()
+        await db.dispose()
+
+
+if __name__ == "__main__":
+    with contextlib.suppress(KeyboardInterrupt):
+        asyncio.run(main())

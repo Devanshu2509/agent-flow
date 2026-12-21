@@ -21,6 +21,7 @@ class EventType(StrEnum):
     STEP_SCHEDULED = "StepScheduled"
     STEP_STARTED = "StepStarted"
     LLM_CALLED = "LLMCalled"
+    MARKER_RECORDED = "MarkerRecorded"
     TOOL_CALLED = "ToolCalled"
     TOOL_RESULT = "ToolResult"
     APPROVAL_REQUESTED = "ApprovalRequested"

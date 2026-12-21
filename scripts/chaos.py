@@ -1,0 +1,194 @@
+import argparse
+import asyncio
+import os
+import random
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import IO
+
+from sqlalchemy import func, select
+
+from engine import events
+from engine.config import get_settings
+from engine.connections import SessionFactory, create_db_engine, create_session_factory
+from engine.db import Run
+from engine.events import EventType, RecordedEvent
+from engine.runs import create_run
+from workflows import registry
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+FAST_RECOVERY = {
+    "AGENTFLOW_LEASE_SECONDS": "4",
+    "AGENTFLOW_HEARTBEAT_SECONDS": "1",
+    "AGENTFLOW_CLAIM_IDLE_SECONDS": "6",
+    "AGENTFLOW_CLAIM_EVERY_SECONDS": "1",
+    "AGENTFLOW_REAPER_INTERVAL_SECONDS": "2",
+    "AGENTFLOW_STUCK_AFTER_SECONDS": "30",
+    "AGENTFLOW_LOG_LEVEL": "WARNING",
+}
+
+
+@dataclass
+class Fleet:
+    logs: Path
+    workers: list[subprocess.Popen[bytes]] = field(default_factory=list)
+    others: list[subprocess.Popen[bytes]] = field(default_factory=list)
+    files: list[IO[bytes]] = field(default_factory=list)
+    started: int = 0
+
+    def spawn(self, module: str) -> subprocess.Popen[bytes]:
+        self.started += 1
+        log = (self.logs / f"{module.split('.')[-1]}-{self.started}.log").open("wb")
+        self.files.append(log)
+        return subprocess.Popen(
+            [sys.executable, "-m", module],
+            cwd=PROJECT_ROOT,
+            env={**os.environ, **FAST_RECOVERY},
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+
+    def start(self, workers: int) -> None:
+        self.others = [self.spawn("engine.relay"), self.spawn("engine.reaper")]
+        self.workers = [self.spawn("engine.worker") for _ in range(workers)]
+
+    def kill_random_worker(self) -> None:
+        victim = random.choice(self.workers)
+        victim.kill()
+        victim.wait()
+        self.workers.remove(victim)
+        self.workers.append(self.spawn("engine.worker"))
+
+    def stop(self) -> None:
+        for process in self.workers + self.others:
+            process.kill()
+            process.wait()
+        for file in self.files:
+            file.close()
+
+
+async def start_runs(sessions: SessionFactory, count: int) -> list[uuid.UUID]:
+    workflow = registry.workflows["ticket_intake"]
+    async with sessions() as session, session.begin():
+        return [
+            await create_run(session, workflow, {"email": f"user{n}@example.com"}, "chaos")
+            for n in range(count)
+        ]
+
+
+async def unfinished(sessions: SessionFactory, run_ids: list[uuid.UUID]) -> int:
+    async with sessions() as session:
+        count = await session.scalar(
+            select(func.count())
+            .select_from(Run)
+            .where(Run.id.in_(run_ids), Run.status.not_in(("completed", "failed", "cancelled")))
+        )
+    return int(count or 0)
+
+
+def problems_in(run_id: uuid.UUID, history: list[RecordedEvent]) -> list[str]:
+    found = []
+    seqs = [event.seq for event in history]
+    if seqs != list(range(1, len(history) + 1)):
+        found.append(f"{run_id}: seq gaps or duplicates {seqs}")
+    if not history or history[-1].type != EventType.RUN_COMPLETED:
+        last = history[-1].type if history else "nothing"
+        found.append(f"{run_id}: ended with {last}, not RunCompleted")
+    completed = Counter(
+        event.payload["step_id"] for event in history if event.type == EventType.STEP_COMPLETED
+    )
+    expected = set(registry.workflows["ticket_intake"].steps)
+    if set(completed) != expected or any(count != 1 for count in completed.values()):
+        found.append(f"{run_id}: step completions {dict(completed)}")
+    return found
+
+
+def percentile(values: list[float], pct: float) -> float:
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(len(ordered) * pct))]
+
+
+async def verify(sessions: SessionFactory, run_ids: list[uuid.UUID], kills: int) -> bool:
+    problems: list[str] = []
+    totals: Counter[str] = Counter()
+    durations: list[float] = []
+    async with sessions() as session:
+        for run_id in run_ids:
+            history = await events.load(session, run_id)
+            problems += problems_in(run_id, history)
+            totals.update(event.type for event in history)
+            durations.append((history[-1].created_at - history[0].created_at).total_seconds())
+
+    steps = len(registry.workflows["ticket_intake"].steps)
+    reruns = totals[EventType.STEP_STARTED] - totals[EventType.STEP_COMPLETED]
+    reruns -= totals[EventType.STEP_FAILED]
+    print()
+    print(f"runs                {len(run_ids)}")
+    print(f"workers killed      {kills}")
+    print(f"completed           {totals[EventType.RUN_COMPLETED]}")
+    print(
+        f"steps completed     {totals[EventType.STEP_COMPLETED]} (expected {steps * len(run_ids)})"
+    )
+    print(f"retries after error {totals[EventType.STEP_FAILED]}")
+    print(f"steps re-run after a crash {reruns}")
+    print(f"run duration p50    {statistics.median(durations):.1f}s")
+    print(f"run duration p95    {percentile(durations, 0.95):.1f}s")
+    print()
+    if problems:
+        print(f"FAILED: {len(problems)} problems")
+        for problem in problems[:20]:
+            print("  " + problem)
+        return False
+    print("PASSED: every run completed, no seq gaps or duplicates, every step completed once")
+    return True
+
+
+async def chaos(args: argparse.Namespace) -> bool:
+    settings = get_settings()
+    db = create_db_engine(settings)
+    sessions = create_session_factory(db)
+    fleet = Fleet(Path(tempfile.mkdtemp(prefix="agentflow-chaos-")))
+    kills = 0
+    try:
+        fleet.start(args.workers)
+        run_ids = await start_runs(sessions, args.runs)
+        print(f"started {args.runs} runs on {args.workers} workers, logs in {fleet.logs}")
+
+        deadline = time.monotonic() + args.timeout
+        next_kill = time.monotonic() + random.uniform(*args.kill_every)
+        while (left := await unfinished(sessions, run_ids)) and time.monotonic() < deadline:
+            if time.monotonic() >= next_kill:
+                fleet.kill_random_worker()
+                kills += 1
+                print(f"killed a worker ({kills} so far), {left} runs unfinished")
+                next_kill = time.monotonic() + random.uniform(*args.kill_every)
+            await asyncio.sleep(0.5)
+
+        if left:
+            print(f"timed out with {left} runs unfinished")
+        return await verify(sessions, run_ids, kills) and not left
+    finally:
+        fleet.stop()
+        await db.dispose()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Kill workers at random while runs are in flight")
+    parser.add_argument("--runs", type=int, default=50)
+    parser.add_argument("--workers", type=int, default=3)
+    parser.add_argument("--kill-every", type=float, nargs=2, default=(2.0, 5.0))
+    parser.add_argument("--timeout", type=float, default=300.0)
+    passed = asyncio.run(chaos(parser.parse_args()))
+    sys.exit(0 if passed else 1)
+
+
+if __name__ == "__main__":
+    main()

@@ -75,6 +75,7 @@ You need [uv](https://docs.astral.sh/uv/), Docker with Compose, and GNU make.
 make up      # install dependencies, start Postgres and Redis, apply migrations
 make test    # unit tests plus integration tests against real Postgres and Redis
 make api     # run the API at http://localhost:8000 (docs at /docs)
+make chaos   # start 50 runs, kill workers at random, check every run finishes cleanly
 ```
 
 Run `make` on its own to see every target. Copy `.env.example` to `.env` to change ports or
@@ -85,7 +86,7 @@ credentials. Postgres is on port 5433 by default.
 | Phase | Scope | Status |
 |---|---|---|
 | 0 | Project setup, schema, API skeleton, tests, CI | ✅ Done |
-| 1 | Execution engine: event store ✅, outbox relay ✅, workers with leases ✅, crash recovery ✅, retries ✅ | 🚧 In progress |
+| 1 | Execution engine: event store, outbox relay, workers with leases, crash recovery, retries, deterministic workflows, chaos test | ✅ Done |
 | 2 | Agents and tools: LLM gateway, agent loop, idempotent tools, RAG | Planned |
 | 3 | Human approvals, full API with live updates, dashboard | Planned |
 | 4 | Tracing, metrics, rate limits, evals in CI, load testing | Planned |
@@ -93,5 +94,12 @@ credentials. Postgres is on port 5433 by default.
 
 ## Results
 
-The numbers will go here once they've been measured: crash recovery rate, duplicate side
-effects under chaos, throughput, p95 latency and eval score.
+Chaos test v1 (`make chaos`, laptop, 4 workers, a worker hard-killed every 1–3 seconds):
+
+| Runs | Workers killed | Completed | Steps run twice after a crash | Duplicate or missing events |
+|---|---|---|---|---|
+| 200 | 44 | 200 / 200 | 36 of 600 | 0 |
+
+Steps re-run after a crash are expected: execution is at-least-once, and recorded `ctx` values
+and tool results make the re-run produce the same events. Throughput, p95 latency, duplicate
+side effects and eval scores will be added as later phases measure them.

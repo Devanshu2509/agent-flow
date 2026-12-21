@@ -15,6 +15,12 @@ class Settings(BaseSettings):
     )
     redis_url: RedisDsn = RedisDsn("redis://localhost:6379/0")
     readiness_timeout_seconds: float = 2.0
+    lease_seconds: float = 30.0
+    heartbeat_seconds: float = 10.0
+    claim_idle_seconds: float = 60.0
+    claim_every_seconds: float = 15.0
+    reaper_interval_seconds: float = 15.0
+    stuck_after_seconds: float = 300.0
 
 
 @lru_cache
