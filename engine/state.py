@@ -18,6 +18,7 @@ class Recorded:
     kind: str
     name: str = ""
     value: Any = None
+    key: str = ""
     done: bool = True
 
 
@@ -69,7 +70,9 @@ class RunState:
             case EventType.MARKER_RECORDED:
                 self.records(payload).append(Recorded(payload["kind"], value=payload["value"]))
             case EventType.TOOL_CALLED:
-                self.records(payload).append(Recorded("tool", payload["tool"], done=False))
+                self.records(payload).append(
+                    Recorded("tool", payload["tool"], key=payload["idempotency_key"], done=False)
+                )
             case EventType.TOOL_RESULT:
                 records = self.records(payload)
                 if not records or records[-1].kind != "tool" or records[-1].done:

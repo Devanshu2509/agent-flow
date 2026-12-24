@@ -163,6 +163,29 @@ class Approval(Base):
     created_at: Mapped[datetime] = created_at()
 
 
+class SentEmail(Base):
+    __tablename__ = "sent_emails"
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("runs.id"), index=True)
+    idempotency_key: Mapped[str] = mapped_column(Text)
+    recipient: Mapped[str] = mapped_column(Text)
+    subject: Mapped[str] = mapped_column(Text)
+    body: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = created_at()
+
+
+class Ticket(Base):
+    __tablename__ = "tickets"
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("runs.id"), index=True)
+    idempotency_key: Mapped[str] = mapped_column(Text)
+    title: Mapped[str] = mapped_column(Text)
+    queue: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = created_at()
+
+
 class Document(Base):
     __tablename__ = "documents"
 

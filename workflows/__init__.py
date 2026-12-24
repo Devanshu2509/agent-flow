@@ -1,10 +1,9 @@
-from engine.workflow import Registry, Tool
+from agents.tools.create_ticket import create_ticket
+from agents.tools.send_email import send_email
+from engine.tools import Toolbox
+from engine.workflow import Registry
 from workflows.ticket_intake import ticket_intake
-from workflows.tools import assign_queue, lookup_customer
+from workflows.tools import lookup_customer
 
 registry = Registry(ticket_intake)
-
-tools: dict[str, Tool] = {
-    "lookup_customer": lookup_customer,
-    "assign_queue": assign_queue,
-}
+tools = Toolbox(lookup_customer, create_ticket, send_email)

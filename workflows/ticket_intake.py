@@ -1,7 +1,7 @@
 from engine.retries import RetryPolicy
 from engine.workflow import StepContext, StepResult, Workflow
 
-ticket_intake = Workflow("ticket_intake")
+ticket_intake = Workflow("ticket_intake", version=2)
 
 
 @ticket_intake.step("receive")
@@ -22,7 +22,29 @@ async def lookup(ctx: StepContext) -> StepResult:
 
 @ticket_intake.step("route")
 async def route(ctx: StepContext) -> StepResult:
+    reference = ctx.outputs["receive"]["reference"]
     tier = ctx.outputs["lookup"]["customer"]["tier"]
-    queue = "priority" if tier == "gold" else "standard"
-    assignment = await ctx.call_tool("assign_queue", {"queue": queue})
-    return StepResult({"reference": ctx.outputs["receive"]["reference"], **assignment})
+    ticket = await ctx.call_tool(
+        "create_ticket",
+        {
+            "title": f"Request {reference} from {ctx.input['email']}",
+            "queue": "priority" if tier == "gold" else "standard",
+        },
+    )
+    return StepResult(ticket, next_step="acknowledge")
+
+
+@ticket_intake.step("acknowledge")
+async def acknowledge(ctx: StepContext) -> StepResult:
+    reference = ctx.outputs["receive"]["reference"]
+    email = await ctx.call_tool(
+        "send_email",
+        {
+            "to": ctx.input["email"],
+            "subject": f"We got your request ({reference})",
+            "body": "Thanks for getting in touch. We'll reply soon.",
+        },
+    )
+    return StepResult(
+        {"reference": reference, **ctx.outputs["route"], "email_id": email["email_id"]}
+    )

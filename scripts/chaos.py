@@ -14,11 +14,12 @@ from pathlib import Path
 from typing import IO
 
 from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from engine import events
 from engine.config import get_settings
 from engine.connections import SessionFactory, create_db_engine, create_session_factory
-from engine.db import Run
+from engine.db import Run, SentEmail, Ticket, ToolCall
 from engine.events import EventType, RecordedEvent
 from engine.runs import create_run
 from workflows import registry
@@ -111,6 +112,22 @@ def problems_in(run_id: uuid.UUID, history: list[RecordedEvent]) -> list[str]:
     return found
 
 
+async def effect_problems(
+    session: AsyncSession, run_ids: list[uuid.UUID], effect: type[SentEmail] | type[Ticket]
+) -> list[str]:
+    rows = await session.execute(
+        select(effect.run_id, func.count())
+        .where(effect.run_id.in_(run_ids))
+        .group_by(effect.run_id)
+    )
+    counts = {run_id: count for run_id, count in rows.all()}
+    return [
+        f"{run_id}: {counts.get(run_id, 0)} rows in {effect.__tablename__}, expected 1"
+        for run_id in run_ids
+        if counts.get(run_id, 0) != 1
+    ]
+
+
 def percentile(values: list[float], pct: float) -> float:
     ordered = sorted(values)
     return ordered[min(len(ordered) - 1, int(len(ordered) * pct))]
@@ -126,6 +143,14 @@ async def verify(sessions: SessionFactory, run_ids: list[uuid.UUID], kills: int)
             problems += problems_in(run_id, history)
             totals.update(event.type for event in history)
             durations.append((history[-1].created_at - history[0].created_at).total_seconds())
+        email_problems = await effect_problems(session, run_ids, SentEmail)
+        ticket_problems = await effect_problems(session, run_ids, Ticket)
+        interrupted = await session.scalar(
+            select(func.count())
+            .select_from(ToolCall)
+            .where(ToolCall.run_id.in_(run_ids), ToolCall.attempts > 1)
+        )
+    problems += email_problems + ticket_problems
 
     steps = len(registry.workflows["ticket_intake"].steps)
     reruns = totals[EventType.STEP_STARTED] - totals[EventType.STEP_COMPLETED]
@@ -139,6 +164,9 @@ async def verify(sessions: SessionFactory, run_ids: list[uuid.UUID], kills: int)
     )
     print(f"retries after error {totals[EventType.STEP_FAILED]}")
     print(f"steps re-run after a crash {reruns}")
+    print(f"side effects started more than once {interrupted}")
+    print(f"runs without exactly one email  {len(email_problems)}")
+    print(f"runs without exactly one ticket {len(ticket_problems)}")
     print(f"run duration p50    {statistics.median(durations):.1f}s")
     print(f"run duration p95    {percentile(durations, 0.95):.1f}s")
     print()
@@ -147,7 +175,7 @@ async def verify(sessions: SessionFactory, run_ids: list[uuid.UUID], kills: int)
         for problem in problems[:20]:
             print("  " + problem)
         return False
-    print("PASSED: every run completed, no seq gaps or duplicates, every step completed once")
+    print("PASSED: every run completed with a clean event log, one ticket and one email each")
     return True
 
 

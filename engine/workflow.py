@@ -1,7 +1,7 @@
 import hashlib
 import json
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Protocol
@@ -25,7 +25,7 @@ class StepResult:
     next_step: str | None = None
 
 
-Tool = Callable[[Json, str], Awaitable[Json]]
+RunTool = Callable[[str, Json, str], Awaitable[Json]]
 Record = Callable[[list[NewEvent]], Awaitable[None]]
 
 
@@ -35,12 +35,12 @@ class StepContext:
         state: RunState,
         step_id: str,
         record: Record,
-        tools: Mapping[str, Tool] | None = None,
+        run_tool: RunTool,
     ) -> None:
         self.state = state
         self.step_id = step_id
         self.record = record
-        self.tools = tools or {}
+        self.run_tool = run_tool
         self.position = 0
 
     @property
@@ -69,19 +69,21 @@ class StepContext:
 
     async def call_tool(self, name: str, args: Json) -> Json:
         position, recorded = self.next_record("tool", name)
+        key = idempotency_key(self.run_id, self.step_id, position, name, args)
+        if recorded and recorded.key != key:
+            raise NonDeterminismError(
+                f"step {self.step_id} call #{position + 1} to {name} has different arguments"
+                " than when first run"
+            )
         if recorded and recorded.done:
             result: Json = recorded.value
             return result
 
-        key = idempotency_key(self.run_id, self.step_id, position, name, args)
         if not recorded:
             called = {"step_id": self.step_id, "tool": name, "args": args, "idempotency_key": key}
             await self.record([NewEvent(EventType.TOOL_CALLED, called)])
 
-        tool = self.tools.get(name)
-        if tool is None:
-            raise UnknownStep(f"no tool named {name!r}")
-        result = await tool(args, key)
+        result = await self.run_tool(name, args, key)
         await self.record(
             [
                 NewEvent(

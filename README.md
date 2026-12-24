@@ -87,19 +87,21 @@ credentials. Postgres is on port 5433 by default.
 |---|---|---|
 | 0 | Project setup, schema, API skeleton, tests, CI | ✅ Done |
 | 1 | Execution engine: event store, outbox relay, workers with leases, crash recovery, retries, deterministic workflows, chaos test | ✅ Done |
-| 2 | Agents and tools: LLM gateway, agent loop, idempotent tools, RAG | Planned |
+| 2 | Agents and tools: idempotent tools ✅, LLM gateway, agent loop, RAG | 🚧 In progress |
 | 3 | Human approvals, full API with live updates, dashboard | Planned |
 | 4 | Tracing, metrics, rate limits, evals in CI, load testing | Planned |
 | 5 | AWS deployment with Terraform, results, demo | Planned |
 
 ## Results
 
-Chaos test v1 (`make chaos`, laptop, 4 workers, a worker hard-killed every 1–3 seconds):
+Chaos test on a laptop: 200 runs of a four-step workflow, 6 workers, one hard-killed every
+1–3 seconds (`uv run python -m scripts.chaos --runs 200 --workers 6 --kill-every 1 3`):
 
-| Runs | Workers killed | Completed | Steps run twice after a crash | Duplicate or missing events |
-|---|---|---|---|---|
-| 200 | 44 | 200 / 200 | 36 of 600 | 0 |
+| Runs completed | Workers killed | Steps re-run after a crash | Duplicate emails | Duplicate tickets | Event log gaps |
+|---|---|---|---|---|---|
+| 200 / 200 | 27 | 24 of 800 | 0 | 0 | 0 |
 
-Steps re-run after a crash are expected: execution is at-least-once, and recorded `ctx` values
-and tool results make the re-run produce the same events. Throughput, p95 latency, duplicate
-side effects and eval scores will be added as later phases measure them.
+Steps can run again after a crash, but recorded results and idempotency keys stop their side
+effects from repeating. The email and ticket tools are mocks that write to Postgres. A real
+provider would also need to deduplicate on the idempotency key. Throughput, latency and eval
+scores will be added as later phases measure them.

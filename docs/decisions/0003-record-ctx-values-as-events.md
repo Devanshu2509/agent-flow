@@ -28,5 +28,5 @@ kept across retries of a step and cleared when the step completes.
 - Re-running a step after a crash replays its earlier choices instead of making new ones.
 - `ctx` calls are async because each one may write an event, and each write is fenced by the
   worker's lease.
-- A crash between a tool's side effect and its `ToolResult` still repeats the call. Phase 2
-  closes that gap with the `tool_calls` table keyed by the idempotency key.
+- A crash between a tool's side effect and its `ToolResult` still repeats the call. ADR 4
+  covers how that gap is closed.

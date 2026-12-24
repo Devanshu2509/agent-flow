@@ -1,16 +1,24 @@
 import asyncio
 from datetime import timedelta
 
+from pydantic import BaseModel
 from redis.asyncio import Redis
+from sqlalchemy import select
 
 from engine import events
 from engine.connections import SessionFactory
+from engine.db import SentEmail, Ticket
 from engine.events import EventType, Json
 from engine.runs import create_run
+from engine.tools import Tool, Toolbox, ToolCallContext
 from engine.worker import Worker, WorkerConfig
 from engine.workflow import Registry, StepContext, StepResult, Workflow
 from tests.integration.helpers import relaying, run_row, running, status_is, wait_until
 from workflows import registry, tools
+
+
+class Charge(BaseModel):
+    amount: int
 
 
 async def test_ticket_intake_runs_end_to_end(sessions: SessionFactory, redis: Redis) -> None:
@@ -25,6 +33,11 @@ async def test_ticket_intake_runs_end_to_end(sessions: SessionFactory, redis: Re
     assert output is not None
     assert output["queue"] in {"priority", "standard"}
     assert len(output["reference"]) == 36
+    async with sessions() as session:
+        email = (await session.scalars(select(SentEmail).where(SentEmail.run_id == run_id))).one()
+        ticket = (await session.scalars(select(Ticket).where(Ticket.run_id == run_id))).one()
+    assert output["email_id"] == str(email.id)
+    assert output["ticket_id"] == str(ticket.id)
 
 
 async def test_crash_after_tool_call_reuses_recorded_values(
@@ -33,9 +46,11 @@ async def test_crash_after_tool_call_reuses_recorded_values(
     charges: list[str] = []
     started = asyncio.Event()
 
-    async def charge(args: Json, idempotency_key: str) -> Json:
-        charges.append(idempotency_key)
-        return {"charged": args["amount"]}
+    async def charge(args: Charge, call: ToolCallContext) -> Json:
+        charges.append(call.info.idempotency_key)
+        return {"charged": args.amount}
+
+    toolbox = Toolbox(Tool("charge", "Charge a card.", Charge, charge))
 
     flow = Workflow("payment")
 
@@ -57,14 +72,14 @@ async def test_crash_after_tool_call_reuses_recorded_values(
         sessions,
         redis,
         payments,
-        tools={"charge": charge},
+        tools=toolbox,
         config=WorkerConfig(lease=lease, heartbeat_seconds=0.3, block_ms=50),
     )
     survivor = Worker(
         sessions,
         redis,
         payments,
-        tools={"charge": charge},
+        tools=toolbox,
         config=WorkerConfig(
             lease=lease,
             heartbeat_seconds=0.3,

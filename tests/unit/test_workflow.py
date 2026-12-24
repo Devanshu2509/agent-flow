@@ -1,3 +1,4 @@
+import contextlib
 import uuid
 from datetime import UTC, datetime
 
@@ -39,7 +40,7 @@ class ToolLog:
         self.keys: list[str] = []
         self.fail = fail
 
-    async def __call__(self, args: Json, idempotency_key: str) -> Json:
+    async def __call__(self, name: str, args: Json, idempotency_key: str) -> Json:
         self.keys.append(idempotency_key)
         if self.fail:
             raise ConnectionError("mail server down")
@@ -51,7 +52,7 @@ def context(state: RunState, tool: ToolLog | None = None) -> StepContext:
         for event in new_events:
             apply(state, event.type, event.payload)
 
-    return StepContext(state, "a", record, {"send_email": tool or ToolLog()})
+    return StepContext(state, "a", record, tool or ToolLog())
 
 
 async def test_now_and_uuid_are_the_same_on_rerun() -> None:
@@ -97,6 +98,18 @@ async def test_changing_the_order_of_calls_is_caught() -> None:
 
     with pytest.raises(NonDeterminismError):
         await context(state).now()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+async def test_changing_tool_arguments_on_rerun_is_caught(fail: bool) -> None:
+    state = started_run()
+    with contextlib.suppress(ConnectionError):
+        await context(state, ToolLog(fail)).call_tool("send_email", {"to": "a@x.io"})
+
+    rerun = ToolLog()
+    with pytest.raises(NonDeterminismError, match="different arguments"):
+        await context(state, rerun).call_tool("send_email", {"to": "b@x.io"})
+    assert rerun.keys == []
 
 
 async def test_records_are_cleared_when_the_step_completes() -> None:

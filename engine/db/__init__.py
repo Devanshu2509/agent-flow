@@ -6,6 +6,8 @@ from engine.db.models import (
     Event,
     OutboxMessage,
     Run,
+    SentEmail,
+    Ticket,
     ToolCall,
     Workflow,
 )
@@ -18,6 +20,8 @@ __all__ = [
     "Event",
     "OutboxMessage",
     "Run",
+    "SentEmail",
+    "Ticket",
     "ToolCall",
     "Workflow",
 ]

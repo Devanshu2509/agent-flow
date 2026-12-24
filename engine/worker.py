@@ -5,7 +5,7 @@ import logging
 import os
 import socket
 import uuid
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, cast
@@ -31,7 +31,8 @@ from engine.relay import wait_or_stop
 from engine.retries import RetryPolicy
 from engine.runs import schedule_step
 from engine.state import RunState, replay
-from engine.workflow import Step, StepContext, StepResult, StepSource, Tool
+from engine.tools import CallInfo, Toolbox
+from engine.workflow import Step, StepContext, StepResult, StepSource
 
 log = logging.getLogger(__name__)
 
@@ -80,7 +81,7 @@ class Worker:
         redis: Redis,
         steps: StepSource,
         *,
-        tools: Mapping[str, Tool] | None = None,
+        tools: Toolbox | None = None,
         name: str | None = None,
         config: WorkerConfig | None = None,
         stream: str = STEPS_STREAM,
@@ -88,7 +89,7 @@ class Worker:
         self.sessions = sessions
         self.redis = redis
         self.steps = steps
-        self.tools = tools or {}
+        self.tools = tools or Toolbox()
         self.name = name or worker_name()
         self.config = config or WorkerConfig()
         self.stream = stream
@@ -238,7 +239,13 @@ class Worker:
             for event in recorded:
                 state.apply(event)
 
-        ctx = StepContext(state, state.current_step or "", record, self.tools)
+        step_id = state.current_step or ""
+
+        async def run_tool(name: str, args: Json, key: str) -> Json:
+            info = CallInfo(state.run_id, step_id, key)
+            return await self.tools.run(self.sessions, name, args, info)
+
+        ctx = StepContext(state, step_id, record, run_tool)
         timeout = step.timeout_seconds or self.config.step_timeout_seconds
         return await asyncio.wait_for(step.fn(ctx), timeout)
 
