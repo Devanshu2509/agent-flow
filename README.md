@@ -87,7 +87,7 @@ credentials. Postgres is on port 5433 by default.
 |---|---|---|
 | 0 | Project setup, schema, API skeleton, tests, CI | ✅ Done |
 | 1 | Execution engine: event store, outbox relay, workers with leases, crash recovery, retries, deterministic workflows, chaos test | ✅ Done |
-| 2 | Agents and tools: idempotent tools ✅, LLM gateway, agent loop, RAG | 🚧 In progress |
+| 2 | Agents and tools: idempotent tools ✅, LLM gateway ✅, agent loop, RAG | 🚧 In progress |
 | 3 | Human approvals, full API with live updates, dashboard | Planned |
 | 4 | Tracing, metrics, rate limits, evals in CI, load testing | Planned |
 | 5 | AWS deployment with Terraform, results, demo | Planned |
