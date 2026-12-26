@@ -5,21 +5,20 @@ from dataclasses import dataclass
 
 import anthropic
 import openai
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 from redis.asyncio import Redis
 
+from agents.llm.answers import WrongShape, ask_again, read_answer
 from agents.llm.claude import Claude
 from agents.llm.gpt import GPT
 from agents.llm.limits import RateLimiter
 from agents.llm.prices import cost_of
 from agents.llm.types import (
-    AssistantMessage,
     Model,
     ModelUnavailable,
     NoAnswer,
     Reply,
     Request,
-    UserMessage,
 )
 from engine.config import Settings
 
@@ -73,35 +72,13 @@ class Gateway:
         for _ in range(2):
             reply = await self.complete(tenant_id, request)
             replies.append(reply)
-            if reply.stop == "bad_schema":
-                # The reply can be cut short, so it's dropped and the same request sent again.
-                problem = "the model couldn't fit its answer to the schema"
-                continue
-            if reply.stop != "done":
-                raise NoAnswer(f"{reply.model} stopped early: {reply.stop}")
             try:
-                return Answered(shape.model_validate_json(reply.text), replies)
-            except ValidationError as error:
-                problem = describe(error)
-            if reply.text:
-                correction = f"That answer didn't fit the schema. {problem}. Try again."
-                request = request.model_copy(
-                    update={
-                        "messages": [
-                            *request.messages,
-                            AssistantMessage(turn=reply.turn()),
-                            UserMessage(text=correction),
-                        ]
-                    }
-                )
+                return Answered(read_answer(reply, shape), replies)
+            except WrongShape as error:
+                problem = str(error)
+            messages = ask_again(request.messages, reply, problem)
+            request = request.model_copy(update={"messages": messages})
         raise NoAnswer(f"no valid answer after a second try: {problem}")
-
-
-def describe(error: ValidationError) -> str:
-    return "; ".join(
-        f"{'.'.join(map(str, problem['loc'])) or 'answer'}: {problem['msg']}"
-        for problem in error.errors()
-    )
 
 
 def configured_models(settings: Settings) -> list[Model]:

@@ -10,6 +10,8 @@ from engine.state import ReplayError, RunState
 from engine.workflow import (
     NonDeterminismError,
     Registry,
+    RunLLM,
+    RunTool,
     StepContext,
     StepResult,
     UnknownStep,
@@ -47,12 +49,16 @@ class ToolLog:
         return {"sent_to": args["to"]}
 
 
-def context(state: RunState, tool: ToolLog | None = None) -> StepContext:
+async def no_llm(request: Json) -> Json:
+    raise AssertionError("no model in this test")
+
+
+def context(state: RunState, tool: RunTool | None = None, llm: RunLLM = no_llm) -> StepContext:
     async def record(new_events: list[NewEvent]) -> None:
         for event in new_events:
             apply(state, event.type, event.payload)
 
-    return StepContext(state, "a", record, tool or ToolLog())
+    return StepContext(state, "a", record, tool or ToolLog(), llm)
 
 
 async def test_now_and_uuid_are_the_same_on_rerun() -> None:

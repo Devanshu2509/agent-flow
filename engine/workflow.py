@@ -9,6 +9,7 @@ from typing import Protocol
 from engine.events import EventType, Json, NewEvent
 from engine.retries import PermanentError, RetryPolicy
 from engine.state import Recorded, RunState
+from engine.tools import ToolError
 
 
 class NonDeterminismError(PermanentError):
@@ -26,6 +27,7 @@ class StepResult:
 
 
 RunTool = Callable[[str, Json, str], Awaitable[Json]]
+RunLLM = Callable[[Json], Awaitable[Json]]
 Record = Callable[[list[NewEvent]], Awaitable[None]]
 
 
@@ -36,11 +38,13 @@ class StepContext:
         step_id: str,
         record: Record,
         run_tool: RunTool,
+        run_llm: RunLLM,
     ) -> None:
         self.state = state
         self.step_id = step_id
         self.record = record
         self.run_tool = run_tool
+        self.run_llm = run_llm
         self.position = 0
 
     @property
@@ -76,6 +80,8 @@ class StepContext:
                 " than when first run"
             )
         if recorded and recorded.done:
+            if recorded.error is not None:
+                raise ToolError(recorded.error)
             result: Json = recorded.value
             return result
 
@@ -83,15 +89,33 @@ class StepContext:
             called = {"step_id": self.step_id, "tool": name, "args": args, "idempotency_key": key}
             await self.record([NewEvent(EventType.TOOL_CALLED, called)])
 
-        result = await self.run_tool(name, args, key)
-        await self.record(
-            [
-                NewEvent(
-                    EventType.TOOL_RESULT, {"step_id": self.step_id, "tool": name, "result": result}
-                )
-            ]
-        )
+        finished: Json = {"step_id": self.step_id, "tool": name}
+        try:
+            result = await self.run_tool(name, args, key)
+        except ToolError as error:
+            finished["error"] = str(error)
+            await self.record([NewEvent(EventType.TOOL_RESULT, finished)])
+            raise
+        finished["result"] = result
+        await self.record([NewEvent(EventType.TOOL_RESULT, finished)])
         return result
+
+    async def call_llm(self, request: Json) -> Json:
+        prompt_hash = digest(request)
+        position, recorded = self.next_record("llm", "")
+        if recorded:
+            if recorded.key != prompt_hash:
+                raise NonDeterminismError(
+                    f"step {self.step_id} call #{position + 1} sends a different prompt"
+                    " than when first run"
+                )
+            replayed: Json = recorded.value
+            return replayed
+
+        reply = await self.run_llm(request)
+        called = {**reply, "step_id": self.step_id, "prompt_hash": prompt_hash}
+        await self.record([NewEvent(EventType.LLM_CALLED, called)])
+        return reply
 
     async def remember(self, kind: str, compute: Callable[[], str]) -> str:
         _, recorded = self.next_record(kind, "")
@@ -125,8 +149,11 @@ class StepContext:
 
 
 def idempotency_key(run_id: uuid.UUID, step_id: str, position: int, tool: str, args: Json) -> str:
-    raw = json.dumps([str(run_id), step_id, position, tool, args], sort_keys=True)
-    return hashlib.sha256(raw.encode()).hexdigest()
+    return digest([str(run_id), step_id, position, tool, args])
+
+
+def digest(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
 StepFn = Callable[[StepContext], Awaitable[StepResult]]

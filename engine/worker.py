@@ -5,14 +5,14 @@ import logging
 import os
 import socket
 import uuid
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, cast
 
 from redis.asyncio import Redis
 from redis.exceptions import ResponseError
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from engine import events, leases
@@ -28,7 +28,7 @@ from engine.events import ConcurrencyError, EventType, Json, NewEvent, RecordedE
 from engine.leases import LeaseLost
 from engine.outbox import DLQ_STREAM, STEPS_STREAM, enqueue
 from engine.relay import wait_or_stop
-from engine.retries import RetryPolicy
+from engine.retries import PermanentError, RetryPolicy
 from engine.runs import schedule_step
 from engine.state import RunState, replay
 from engine.tools import CallInfo, Toolbox
@@ -37,6 +37,8 @@ from engine.workflow import Step, StepContext, StepResult, StepSource
 log = logging.getLogger(__name__)
 
 GROUP = "workers"
+
+CallLLM = Callable[[str, Json], Awaitable[Json]]
 
 
 @dataclass(frozen=True)
@@ -66,6 +68,10 @@ def worker_name() -> str:
     return f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
 
 
+async def no_llm(tenant_id: str, request: Json) -> Json:
+    raise PermanentError("this worker has no model configured")
+
+
 async def ensure_group(redis: Redis, stream: str = STEPS_STREAM) -> None:
     try:
         await redis.xgroup_create(stream, GROUP, id="0", mkstream=True)
@@ -82,6 +88,7 @@ class Worker:
         steps: StepSource,
         *,
         tools: Toolbox | None = None,
+        llm: CallLLM = no_llm,
         name: str | None = None,
         config: WorkerConfig | None = None,
         stream: str = STEPS_STREAM,
@@ -90,6 +97,7 @@ class Worker:
         self.redis = redis
         self.steps = steps
         self.tools = tools or Toolbox()
+        self.llm = llm
         self.name = name or worker_name()
         self.config = config or WorkerConfig()
         self.stream = stream
@@ -171,6 +179,9 @@ class Worker:
     async def execute(self, message: StepMessage) -> None:
         async with self.sessions() as session:
             state = replay(message.run_id, await events.load(session, message.run_id))
+            tenant_id = (
+                await session.scalars(select(Run.tenant_id).where(Run.id == message.run_id))
+            ).one()
 
         if (
             state.finished
@@ -200,7 +211,9 @@ class Worker:
         try:
             step = self.steps.step(state.workflow, message.step_id)
             retry = step.retry or retry
-            result = await self.with_heartbeat(message.run_id, self.run_step(step, state))
+            result = await self.with_heartbeat(
+                message.run_id, self.run_step(step, state, tenant_id)
+            )
         except (LeaseLost, ConcurrencyError):
             raise
         except Exception as error:
@@ -232,7 +245,7 @@ class Worker:
                     release=True,
                 )
 
-    async def run_step(self, step: Step, state: RunState) -> StepResult:
+    async def run_step(self, step: Step, state: RunState, tenant_id: str) -> StepResult:
         async def record(new_events: list[NewEvent]) -> None:
             async with self.sessions() as session, session.begin():
                 recorded = await self.commit(session, state, new_events, status="running")
@@ -245,7 +258,10 @@ class Worker:
             info = CallInfo(state.run_id, step_id, key)
             return await self.tools.run(self.sessions, name, args, info)
 
-        ctx = StepContext(state, step_id, record, run_tool)
+        async def run_llm(request: Json) -> Json:
+            return await self.llm(tenant_id, request)
+
+        ctx = StepContext(state, step_id, record, run_tool, run_llm)
         timeout = step.timeout_seconds or self.config.step_timeout_seconds
         return await asyncio.wait_for(step.fn(ctx), timeout)
 
@@ -380,6 +396,7 @@ def parse(message_id: str, fields: dict[str, str]) -> StepMessage:
 
 
 async def main() -> None:
+    from agents.llm.connect import LazyGateway
     from workflows import registry, tools
 
     settings = get_settings()
@@ -392,7 +409,14 @@ async def main() -> None:
     )
     db = create_db_engine(settings)
     redis = create_redis(settings)
-    worker = Worker(create_session_factory(db), redis, registry, tools=tools, config=config)
+    worker = Worker(
+        create_session_factory(db),
+        redis,
+        registry,
+        tools=tools,
+        llm=LazyGateway(settings, redis),
+        config=config,
+    )
     log.info("worker %s started", worker.name)
     try:
         await worker.run(asyncio.Event())

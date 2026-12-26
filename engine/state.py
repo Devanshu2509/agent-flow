@@ -20,6 +20,7 @@ class Recorded:
     value: Any = None
     key: str = ""
     done: bool = True
+    error: str | None = None
 
 
 @dataclass
@@ -77,7 +78,8 @@ class RunState:
                 records = self.records(payload)
                 if not records or records[-1].kind != "tool" or records[-1].done:
                     raise ReplayError(f"ToolResult at seq {event.seq} has no open ToolCalled")
-                records[-1].value = payload["result"]
+                records[-1].value = payload.get("result")
+                records[-1].error = payload.get("error")
                 records[-1].done = True
             case EventType.STEP_FAILED:
                 self.error = payload.get("error")
@@ -91,7 +93,9 @@ class RunState:
             case EventType.RUN_CANCELLED:
                 self.status = "cancelled"
             case EventType.LLM_CALLED:
-                pass
+                self.records(payload).append(
+                    Recorded("llm", value=payload, key=payload["prompt_hash"])
+                )
 
         self.last_seq = event.seq
 

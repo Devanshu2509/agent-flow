@@ -17,11 +17,15 @@ from engine.retries import PermanentError
 log = logging.getLogger(__name__)
 
 
-class UnknownTool(PermanentError):
+class ToolError(PermanentError):
+    """The call itself was wrong, so repeating it won't help. Agents get to see the message."""
+
+
+class UnknownTool(ToolError):
     pass
 
 
-class InvalidToolArgs(PermanentError):
+class InvalidToolArgs(ToolError):
     pass
 
 
@@ -72,12 +76,19 @@ class Toolbox:
         try:
             parsed = tool.input.model_validate(args)
         except ValidationError as error:
-            raise InvalidToolArgs(f"{name}: {error}") from error
+            raise InvalidToolArgs(f"{name}: {describe(error)}") from error
 
         if tool.side_effect:
             return await run_once(sessions, tool, args, parsed, info)
         async with sessions() as session:
             return await tool.fn(parsed, ToolCallContext(info, session))
+
+
+def describe(error: ValidationError) -> str:
+    return "; ".join(
+        f"{'.'.join(map(str, problem['loc'])) or 'input'}: {problem['msg']}"
+        for problem in error.errors()
+    )
 
 
 async def run_once(
