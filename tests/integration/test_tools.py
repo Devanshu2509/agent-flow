@@ -57,7 +57,7 @@ def toolbox(mailer: Mailer) -> Toolbox:
 
 
 async def call_info(sessions: SessionFactory) -> CallInfo:
-    return CallInfo(await new_run(sessions), "a", uuid.uuid4().hex)
+    return CallInfo(await new_run(sessions), "a", uuid.uuid4().hex, "t1")
 
 
 async def emails(sessions: SessionFactory, info: CallInfo) -> int:

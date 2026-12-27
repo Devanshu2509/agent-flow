@@ -75,6 +75,7 @@ You need [uv](https://docs.astral.sh/uv/), Docker with Compose, and GNU make.
 make up      # install dependencies, start Postgres and Redis, apply migrations
 make test    # unit tests plus integration tests against real Postgres and Redis
 make api     # run the API at http://localhost:8000 (docs at /docs)
+make seed    # load the sample help articles for the search_docs tool
 make chaos   # start 50 runs, kill workers at random, check every run finishes cleanly
 ```
 
@@ -87,7 +88,7 @@ credentials. Postgres is on port 5433 by default.
 |---|---|---|
 | 0 | Project setup, schema, API skeleton, tests, CI | ✅ Done |
 | 1 | Execution engine: event store, outbox relay, workers with leases, crash recovery, retries, deterministic workflows, chaos test | ✅ Done |
-| 2 | Agents and tools: idempotent tools ✅, LLM gateway ✅, agent loop ✅, RAG | 🚧 In progress |
+| 2 | Agents and tools: idempotent tools ✅, LLM gateway ✅, agent loop ✅, RAG ✅, `http_get` and `sql_query` tools ✅, support triage | 🚧 In progress |
 | 3 | Human approvals, full API with live updates, dashboard | Planned |
 | 4 | Tracing, metrics, rate limits, evals in CI, load testing | Planned |
 | 5 | AWS deployment with Terraform, results, demo | Planned |

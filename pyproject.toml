@@ -9,6 +9,7 @@ dependencies = [
     "anthropic>=2.25,<3",
     "asyncpg>=0.32.0",
     "fastapi>=0.163.1",
+    "httpx2>=2.12",
     "openai>=3.76,<4",
     "pgvector>=0.5.1",
     "pydantic-settings>=2.16.3",
@@ -20,7 +21,6 @@ dependencies = [
 [dependency-groups]
 dev = [
     "httpx>=0.28.1",
-    "httpx2>=2.12",
     "mypy>=2.4.1",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",

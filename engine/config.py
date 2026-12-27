@@ -29,6 +29,8 @@ class Settings(BaseSettings):
     llm_requests_per_minute: float = Field(default=60.0, gt=0)
     llm_burst: int = Field(default=10, ge=1)
     llm_max_wait_seconds: float = 60.0
+    embeddings: Literal["words", "openai"] = "words"
+    http_allowed_hosts: list[str] = []
 
 
 @lru_cache

@@ -255,7 +255,7 @@ class Worker:
         step_id = state.current_step or ""
 
         async def run_tool(name: str, args: Json, key: str) -> Json:
-            info = CallInfo(state.run_id, step_id, key)
+            info = CallInfo(state.run_id, step_id, key, tenant_id)
             return await self.tools.run(self.sessions, name, args, info)
 
         async def run_llm(request: Json) -> Json:

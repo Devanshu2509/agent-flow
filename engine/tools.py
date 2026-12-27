@@ -34,6 +34,7 @@ class CallInfo:
     run_id: uuid.UUID
     step_id: str
     idempotency_key: str
+    tenant_id: str
 
 
 @dataclass(frozen=True)
