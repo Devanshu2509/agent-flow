@@ -4,8 +4,8 @@ AgentFlow runs long, multi-step AI agent workflows reliably. If a worker crashes
 through a run, another worker picks it up exactly where it stopped, and nothing that already
 happened is done a second time.
 
-> **Status:** early build. The foundation is done (schema, API skeleton, tests, CI). The
-> execution engine is being built now. See the [roadmap](#roadmap).
+> **Status:** the execution engine and the agent layer work. Human approvals, the full API and
+> the dashboard come next. See the [roadmap](#roadmap).
 
 ## The problem
 
@@ -48,6 +48,18 @@ queue can never disagree about what needs doing.
 The result is **at-least-once delivery with idempotent handlers**, which gives
 **exactly-once effects**. That's the strongest guarantee you can actually get over a network.
 
+## Example: support triage
+
+[`workflows/support_triage.py`](workflows/support_triage.py) looks up the customer, lets an agent
+search the help articles and draft a reply, opens a ticket and sends the email.
+
+The agent can only search. Code decides who gets the email, and checks that the articles the reply
+names really came up in the search. Anything doubtful goes to a person.
+
+To watch it, run `make seed`, then `make relay` and `make worker` in two terminals and
+`make triage` in a third. A scripted stand-in plays the model by default, so it's free and needs
+no key. For real models, set `AGENTFLOW_LLM=live` and your credentials in `.env`.
+
 ## What it will do
 
 - Define a workflow as steps: LLM calls, tool calls, human approvals and timed waits
@@ -88,19 +100,23 @@ credentials. Postgres is on port 5433 by default.
 |---|---|---|
 | 0 | Project setup, schema, API skeleton, tests, CI | ✅ Done |
 | 1 | Execution engine: event store, outbox relay, workers with leases, crash recovery, retries, deterministic workflows, chaos test | ✅ Done |
-| 2 | Agents and tools: idempotent tools ✅, LLM gateway ✅, agent loop ✅, RAG ✅, `http_get` and `sql_query` tools ✅, support triage | 🚧 In progress |
+| 2 | Agents and tools: idempotent tools ✅, LLM gateway ✅, agent loop ✅, RAG ✅, `http_get` and `sql_query` tools ✅, support triage ✅ | ✅ Done |
 | 3 | Human approvals, full API with live updates, dashboard | Planned |
 | 4 | Tracing, metrics, rate limits, evals in CI, load testing | Planned |
 | 5 | AWS deployment with Terraform, results, demo | Planned |
 
 ## Results
 
-Chaos test on a laptop: 200 runs of a four-step workflow, 6 workers, one hard-killed every
-1–3 seconds (`uv run python -m scripts.chaos --runs 200 --workers 6 --kill-every 1 3`):
+Chaos test on a laptop with 6 workers, one hard-killed every 1–3 seconds
+(`uv run python -m scripts.chaos --workflow ticket_intake --runs 200 --workers 6 --kill-every 1 3`):
 
-| Runs completed | Workers killed | Steps re-run after a crash | Duplicate emails | Duplicate tickets | Event log gaps |
-|---|---|---|---|---|---|
-| 200 / 200 | 27 | 24 of 800 | 0 | 0 | 0 |
+| Workflow | Runs completed | Workers killed | Steps re-run after a crash | Duplicate emails | Duplicate tickets | Event log gaps |
+|---|---|---|---|---|---|---|
+| `ticket_intake` | 200 / 200 | 27 | 24 of 800 | 0 | 0 | 0 |
+| `support_triage`, scripted model | 50 / 50 | 18 | 13 of 200 | 0 | 0 | 0 |
+
+In the triage runs, restarted steps read 6 finished model calls back from the log instead of
+making them again.
 
 Steps can run again after a crash, but recorded results and idempotency keys stop their side
 effects from repeating. The email and ticket tools are mocks that write to Postgres. A real

@@ -38,6 +38,7 @@ class AgentResult[Answer: BaseModel]:
     turns: int
     tokens: int
     cost_usd: float | None
+    messages: list[Message]
 
 
 async def run_agent[Answer: BaseModel](
@@ -69,7 +70,7 @@ async def run_agent[Answer: BaseModel](
             messages += [AssistantMessage(turn=reply.turn()), ToolMessage(outputs=outputs)]
             continue
         try:
-            return AgentResult(read_answer(reply, agent.answer), turn, tokens, cost)
+            return AgentResult(read_answer(reply, agent.answer), turn, tokens, cost, messages)
         except WrongShape as error:
             if corrected:
                 raise NoAnswer(f"no valid answer after a second try: {error}") from error

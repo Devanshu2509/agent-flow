@@ -398,6 +398,7 @@ def parse(message_id: str, fields: dict[str, str]) -> StepMessage:
 async def main() -> None:
     from agents.llm.connect import LazyGateway
     from workflows import registry, tools
+    from workflows.scripted import scripted_model
 
     settings = get_settings()
     logging.basicConfig(level=settings.log_level, format="%(asctime)s %(levelname)s %(message)s")
@@ -414,7 +415,7 @@ async def main() -> None:
         redis,
         registry,
         tools=tools,
-        llm=LazyGateway(settings, redis),
+        llm=LazyGateway(settings, redis) if settings.llm == "live" else scripted_model,
         config=config,
     )
     log.info("worker %s started", worker.name)

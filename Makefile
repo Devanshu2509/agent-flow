@@ -2,7 +2,7 @@ UV ?= uv
 RUN := $(UV) run python -m
 
 .DEFAULT_GOAL := help
-.PHONY: help install up down reset logs migrate api relay reaper worker lint format test test-unit test-integration chaos seed load evals
+.PHONY: help install up down reset logs migrate api relay reaper worker lint format test test-unit test-integration chaos seed triage load evals
 
 help:
 	@printf '  %-18s %s\n' \
@@ -22,6 +22,7 @@ help:
 		test-unit "unit tests only, no Docker needed" \
 		test-integration "integration tests with Testcontainers" \
 		seed "load the sample help articles (needs make up)" \
+		triage "send one support ticket through the agent (needs seed, relay, worker)" \
 		chaos "kill workers at random during 50 runs and check them (needs make up)"
 
 install:
@@ -78,6 +79,9 @@ chaos:
 
 seed:
 	$(RUN) scripts.seed
+
+triage:
+	$(RUN) scripts.triage
 
 load:
 	@echo make load arrives in Phase 4

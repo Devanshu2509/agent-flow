@@ -22,6 +22,8 @@ class Settings(BaseSettings):
     reaper_interval_seconds: float = 15.0
     stuck_after_seconds: float = 300.0
 
+    # Real models cost money, so they have to be asked for.
+    llm: Literal["scripted", "live"] = "scripted"
     anthropic_model: str = "claude-opus-5-6"
     openai_model: str = "gpt-6.2-sol"
     anthropic_api_key: SecretStr | None = Field(default=None, validation_alias="ANTHROPIC_API_KEY")

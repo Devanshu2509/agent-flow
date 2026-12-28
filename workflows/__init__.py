@@ -5,8 +5,9 @@ from agents.tools.send_email import send_email
 from agents.tools.sql_query import sql_query
 from engine.tools import Toolbox
 from engine.workflow import Registry
+from workflows.support_triage import support_triage
 from workflows.ticket_intake import ticket_intake
 from workflows.tools import lookup_customer
 
-registry = Registry(ticket_intake)
+registry = Registry(ticket_intake, support_triage)
 tools = Toolbox(lookup_customer, create_ticket, send_email, search_docs, http_get, sql_query)

@@ -20,8 +20,9 @@ from engine import events
 from engine.config import get_settings
 from engine.connections import SessionFactory, create_db_engine, create_session_factory
 from engine.db import Run, SentEmail, Ticket, ToolCall
-from engine.events import EventType, RecordedEvent
+from engine.events import EventType, Json, RecordedEvent
 from engine.runs import create_run
+from scripts.seed import seed
 from workflows import registry
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -35,6 +36,12 @@ FAST_RECOVERY = {
     "AGENTFLOW_STUCK_AFTER_SECONDS": "30",
     "AGENTFLOW_LOG_LEVEL": "WARNING",
 }
+
+# Hundreds of runs on a paid API would get expensive.
+FREE = {"AGENTFLOW_LLM": "scripted", "AGENTFLOW_EMBEDDINGS": "words"}
+
+SUBJECTS = ["Refund for my yearly plan", "Password reset link", "Payment failed", "Office dogs"]
+MODEL_CALLS = {"support_triage": 3}
 
 
 @dataclass
@@ -76,13 +83,18 @@ class Fleet:
             file.close()
 
 
-async def start_runs(sessions: SessionFactory, count: int) -> list[uuid.UUID]:
-    workflow = registry.workflows["ticket_intake"]
+def ticket(number: int) -> Json:
+    return {
+        "email": f"user{number}@example.com",
+        "subject": SUBJECTS[number % len(SUBJECTS)],
+        "body": f"Hello, can you help me with this? My reference is {number}.",
+    }
+
+
+async def start_runs(sessions: SessionFactory, name: str, count: int) -> list[uuid.UUID]:
+    workflow = registry.workflows[name]
     async with sessions() as session, session.begin():
-        return [
-            await create_run(session, workflow, {"email": f"user{n}@example.com"}, "chaos")
-            for n in range(count)
-        ]
+        return [await create_run(session, workflow, ticket(n), "chaos") for n in range(count)]
 
 
 async def unfinished(sessions: SessionFactory, run_ids: list[uuid.UUID]) -> int:
@@ -95,7 +107,7 @@ async def unfinished(sessions: SessionFactory, run_ids: list[uuid.UUID]) -> int:
     return int(count or 0)
 
 
-def problems_in(run_id: uuid.UUID, history: list[RecordedEvent]) -> list[str]:
+def problems_in(name: str, run_id: uuid.UUID, history: list[RecordedEvent]) -> list[str]:
     found = []
     seqs = [event.seq for event in history]
     if seqs != list(range(1, len(history) + 1)):
@@ -106,10 +118,26 @@ def problems_in(run_id: uuid.UUID, history: list[RecordedEvent]) -> list[str]:
     completed = Counter(
         event.payload["step_id"] for event in history if event.type == EventType.STEP_COMPLETED
     )
-    expected = set(registry.workflows["ticket_intake"].steps)
+    expected = set(registry.workflows[name].steps)
     if set(completed) != expected or any(count != 1 for count in completed.values()):
         found.append(f"{run_id}: step completions {dict(completed)}")
+    model_calls = sum(event.type == EventType.LLM_CALLED for event in history)
+    if model_calls != MODEL_CALLS.get(name, 0):
+        found.append(f"{run_id}: {model_calls} model calls recorded")
     return found
+
+
+def replayed_model_calls(history: list[RecordedEvent]) -> int:
+    """How many model calls restarted steps read back from the log instead of making again."""
+    replayed = finished = 0
+    for event in history:
+        if event.type == EventType.LLM_CALLED:
+            finished += 1
+        elif event.type == EventType.STEP_STARTED:
+            replayed += finished
+        elif event.type == EventType.STEP_COMPLETED:
+            finished = 0
+    return replayed
 
 
 async def effect_problems(
@@ -133,14 +161,16 @@ def percentile(values: list[float], pct: float) -> float:
     return ordered[min(len(ordered) - 1, int(len(ordered) * pct))]
 
 
-async def verify(sessions: SessionFactory, run_ids: list[uuid.UUID], kills: int) -> bool:
+async def verify(sessions: SessionFactory, name: str, run_ids: list[uuid.UUID], kills: int) -> bool:
     problems: list[str] = []
     totals: Counter[str] = Counter()
     durations: list[float] = []
+    replayed = 0
     async with sessions() as session:
         for run_id in run_ids:
             history = await events.load(session, run_id)
-            problems += problems_in(run_id, history)
+            problems += problems_in(name, run_id, history)
+            replayed += replayed_model_calls(history)
             totals.update(event.type for event in history)
             durations.append((history[-1].created_at - history[0].created_at).total_seconds())
         email_problems = await effect_problems(session, run_ids, SentEmail)
@@ -152,7 +182,7 @@ async def verify(sessions: SessionFactory, run_ids: list[uuid.UUID], kills: int)
         )
     problems += email_problems + ticket_problems
 
-    steps = len(registry.workflows["ticket_intake"].steps)
+    steps = len(registry.workflows[name].steps)
     reruns = totals[EventType.STEP_STARTED] - totals[EventType.STEP_COMPLETED]
     reruns -= totals[EventType.STEP_FAILED]
     print()
@@ -164,6 +194,8 @@ async def verify(sessions: SessionFactory, run_ids: list[uuid.UUID], kills: int)
     )
     print(f"retries after error {totals[EventType.STEP_FAILED]}")
     print(f"steps re-run after a crash {reruns}")
+    print(f"model calls         {totals[EventType.LLM_CALLED]}")
+    print(f"model calls replayed after a crash {replayed}")
     print(f"side effects started more than once {interrupted}")
     print(f"runs without exactly one email  {len(email_problems)}")
     print(f"runs without exactly one ticket {len(ticket_problems)}")
@@ -186,9 +218,13 @@ async def chaos(args: argparse.Namespace) -> bool:
     fleet = Fleet(Path(tempfile.mkdtemp(prefix="agentflow-chaos-")))
     kills = 0
     try:
+        await seed(sessions, "chaos")
         fleet.start(args.workers)
-        run_ids = await start_runs(sessions, args.runs)
-        print(f"started {args.runs} runs on {args.workers} workers, logs in {fleet.logs}")
+        run_ids = await start_runs(sessions, args.workflow, args.runs)
+        print(
+            f"started {args.runs} {args.workflow} runs on {args.workers} workers,"
+            f" logs in {fleet.logs}"
+        )
 
         deadline = time.monotonic() + args.timeout
         next_kill = time.monotonic() + random.uniform(*args.kill_every)
@@ -202,7 +238,7 @@ async def chaos(args: argparse.Namespace) -> bool:
 
         if left:
             print(f"timed out with {left} runs unfinished")
-        return await verify(sessions, run_ids, kills) and not left
+        return await verify(sessions, args.workflow, run_ids, kills) and not left
     finally:
         fleet.stop()
         await db.dispose()
@@ -210,11 +246,14 @@ async def chaos(args: argparse.Namespace) -> bool:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Kill workers at random while runs are in flight")
+    parser.add_argument("--workflow", choices=registry.workflows, default="support_triage")
     parser.add_argument("--runs", type=int, default=50)
     parser.add_argument("--workers", type=int, default=3)
     parser.add_argument("--kill-every", type=float, nargs=2, default=(2.0, 5.0))
     parser.add_argument("--timeout", type=float, default=300.0)
-    passed = asyncio.run(chaos(parser.parse_args()))
+    args = parser.parse_args()
+    os.environ.update(FREE)
+    passed = asyncio.run(chaos(args))
     sys.exit(0 if passed else 1)
 
 
