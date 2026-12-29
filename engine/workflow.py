@@ -3,7 +3,7 @@ import json
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
 from engine.events import EventType, Json, NewEvent
@@ -24,6 +24,27 @@ class UnknownStep(PermanentError):
 class StepResult:
     output: Json = field(default_factory=dict)
     next_step: str | None = None
+
+
+@dataclass(frozen=True)
+class Decision:
+    status: str
+    by: str | None = None
+    comment: str | None = None
+
+    @property
+    def approved(self) -> bool:
+        return self.status == "approved"
+
+
+# Not an Exception, so a step that catches those can't swallow it by accident.
+class Pause(BaseException):
+    def __init__(self, prompt: str, context: Json, expires_after: timedelta | None) -> None:
+        super().__init__(prompt)
+        self.prompt = prompt
+        self.context = context
+        self.expires_after = expires_after
+        self.hash = digest([prompt, context])
 
 
 RunTool = Callable[[str, Json, str], Awaitable[Json]]
@@ -116,6 +137,24 @@ class StepContext:
         called = {**reply, "step_id": self.step_id, "prompt_hash": prompt_hash}
         await self.record([NewEvent(EventType.LLM_CALLED, called)])
         return reply
+
+    async def ask_person(
+        self, prompt: str, context: Json, expires_after: timedelta | None = None
+    ) -> Decision:
+        """Stops the step here until someone decides. It then runs again from the top, and this
+        returns the decision. No answer in time gives a decision with status "expired"."""
+        question = Pause(prompt, context, expires_after)
+        _, recorded = self.next_record("question", "")
+        if recorded:
+            if recorded.key != question.hash:
+                raise NonDeterminismError(
+                    f"step {self.step_id} asks something else than what was decided on"
+                )
+            decided: Json = recorded.value
+            return Decision(decided["status"], decided["by"], decided["comment"])
+        if self.step_id in self.state.asked:
+            raise PermanentError(f"step {self.step_id} can only ask a person once per run")
+        raise question
 
     async def remember(self, kind: str, compute: Callable[[], str]) -> str:
         _, recorded = self.next_record(kind, "")

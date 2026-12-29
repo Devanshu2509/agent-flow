@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import contextlib
 import os
 import random
 import statistics
@@ -16,14 +17,15 @@ from typing import IO
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from engine import events
+from engine import approvals, events
 from engine.config import get_settings
 from engine.connections import SessionFactory, create_db_engine, create_session_factory
-from engine.db import Run, SentEmail, Ticket, ToolCall
+from engine.db import Approval, Run, SentEmail, Ticket, ToolCall
 from engine.events import EventType, Json, RecordedEvent
 from engine.runs import create_run
 from scripts.seed import seed
 from workflows import registry
+from workflows.support_triage import HANDOFF
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -97,6 +99,42 @@ async def start_runs(sessions: SessionFactory, name: str, count: int) -> list[uu
         return [await create_run(session, workflow, ticket(n), "chaos") for n in range(count)]
 
 
+async def click(sessions: SessionFactory, approval_id: uuid.UUID, by: str) -> None:
+    verdict: approvals.Verdict = random.choice(("approved", "approved", "rejected"))
+    with contextlib.suppress(approvals.ApprovalClosed):
+        async with sessions() as session, session.begin():
+            await approvals.decide(session, approval_id, "chaos", verdict, by)
+
+
+async def review(sessions: SessionFactory, run_ids: list[uuid.UUID]) -> None:
+    """Two people answer every question at the same moment, and may well disagree."""
+    async with sessions() as session:
+        waiting = list(
+            await session.scalars(
+                select(Approval.id).where(
+                    Approval.run_id.in_(run_ids), Approval.status == "pending"
+                )
+            )
+        )
+    for approval_id in waiting:
+        await asyncio.gather(
+            click(sessions, approval_id, "Asha"), click(sessions, approval_id, "Ben")
+        )
+
+
+async def review_problems(session: AsyncSession, run_ids: list[uuid.UUID]) -> list[str]:
+    rows = await session.execute(
+        select(SentEmail.run_id, SentEmail.body, Approval.status)
+        .outerjoin(Approval, Approval.run_id == SentEmail.run_id)
+        .where(SentEmail.run_id.in_(run_ids))
+    )
+    return [
+        f"{run_id}: review says {status}, but the email is {body[:40]!r}"
+        for run_id, body, status in rows.all()
+        if (status == "approved") != (body != HANDOFF)
+    ]
+
+
 async def unfinished(sessions: SessionFactory, run_ids: list[uuid.UUID]) -> int:
     async with sessions() as session:
         count = await session.scalar(
@@ -124,6 +162,10 @@ def problems_in(name: str, run_id: uuid.UUID, history: list[RecordedEvent]) -> l
     model_calls = sum(event.type == EventType.LLM_CALLED for event in history)
     if model_calls != MODEL_CALLS.get(name, 0):
         found.append(f"{run_id}: {model_calls} model calls recorded")
+    asked = sum(event.type == EventType.APPROVAL_REQUESTED for event in history)
+    decided = sum(event.type == EventType.APPROVAL_DECIDED for event in history)
+    if asked != decided or asked > 1:
+        found.append(f"{run_id}: asked {asked} times, decided {decided} times")
     return found
 
 
@@ -180,11 +222,17 @@ async def verify(sessions: SessionFactory, name: str, run_ids: list[uuid.UUID], 
             .select_from(ToolCall)
             .where(ToolCall.run_id.in_(run_ids), ToolCall.attempts > 1)
         )
+        if name == "support_triage":
+            problems += await review_problems(session, run_ids)
+        verdicts = Counter(
+            await session.scalars(select(Approval.status).where(Approval.run_id.in_(run_ids)))
+        )
     problems += email_problems + ticket_problems
 
     steps = len(registry.workflows[name].steps)
     reruns = totals[EventType.STEP_STARTED] - totals[EventType.STEP_COMPLETED]
-    reruns -= totals[EventType.STEP_FAILED]
+    # A step that asked a person starts a second time to get the answer.
+    reruns -= totals[EventType.STEP_FAILED] + totals[EventType.APPROVAL_DECIDED]
     print()
     print(f"runs                {len(run_ids)}")
     print(f"workers killed      {kills}")
@@ -196,6 +244,7 @@ async def verify(sessions: SessionFactory, name: str, run_ids: list[uuid.UUID], 
     print(f"steps re-run after a crash {reruns}")
     print(f"model calls         {totals[EventType.LLM_CALLED]}")
     print(f"model calls replayed after a crash {replayed}")
+    print(f"replies approved    {verdicts['approved']}, rejected {verdicts['rejected']}")
     print(f"side effects started more than once {interrupted}")
     print(f"runs without exactly one email  {len(email_problems)}")
     print(f"runs without exactly one ticket {len(ticket_problems)}")
@@ -229,6 +278,7 @@ async def chaos(args: argparse.Namespace) -> bool:
         deadline = time.monotonic() + args.timeout
         next_kill = time.monotonic() + random.uniform(*args.kill_every)
         while (left := await unfinished(sessions, run_ids)) and time.monotonic() < deadline:
+            await review(sessions, run_ids)
             if time.monotonic() >= next_kill:
                 fleet.kill_random_worker()
                 kills += 1

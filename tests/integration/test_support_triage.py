@@ -8,9 +8,9 @@ from sqlalchemy import select
 from agents.llm.types import Reply, Request, Stop, ToolMessage, ToolRequest
 from agents.rag.embed import WordHash
 from agents.rag.store import add_document
-from engine import events
+from engine import approvals, events
 from engine.connections import SessionFactory
-from engine.db import SentEmail, Ticket
+from engine.db import Approval, SentEmail, Ticket
 from engine.events import EventType, Json
 from engine.runs import create_run
 from engine.worker import CallLLM, Worker, WorkerConfig
@@ -56,11 +56,27 @@ async def results(sessions: SessionFactory, run_id: uuid.UUID) -> tuple[SentEmai
     return email, ticket, output
 
 
+async def review(
+    sessions: SessionFactory,
+    run_id: uuid.UUID,
+    tenant: str,
+    verdict: approvals.Verdict,
+    comment: str | None = None,
+) -> Approval:
+    await wait_until(status_is(sessions, run_id, "waiting"), seconds=40)
+    async with sessions() as session, session.begin():
+        question = (await session.scalars(select(Approval).where(Approval.run_id == run_id))).one()
+        return await approvals.decide(session, question.id, tenant, verdict, "Asha", comment)
+
+
 async def handle(
     sessions: SessionFactory, redis: Redis, run_id: uuid.UUID, llm: CallLLM = scripted_model
 ) -> tuple[SentEmail, Ticket, Json]:
+    """For tickets that go to a person anyway, so there's no reply to approve."""
     async with relaying(sessions, redis), running(worker(sessions, redis, llm)):
         await wait_until(status_is(sessions, run_id, "completed"), seconds=40)
+    async with sessions() as session:
+        assert not (await session.scalars(select(Approval).where(Approval.run_id == run_id))).all()
     return await results(sessions, run_id)
 
 
@@ -81,15 +97,33 @@ def always(stop: Stop = "done", **changes: object) -> CallLLM:
     return reply
 
 
-async def test_ticket_is_answered_from_the_help_articles(
+async def test_approved_reply_is_sent_exactly_as_it_was_shown(
     sessions: SessionFactory, redis: Redis
 ) -> None:
     tenant = uuid.uuid4().hex
     await add_refund_article(sessions, tenant)
-    email, ticket, output = await handle(sessions, redis, await start(sessions, tenant))
+    run_id = await start(sessions, tenant)
+    async with relaying(sessions, redis), running(worker(sessions, redis, scripted_model)):
+        question = await review(sessions, run_id, tenant, "approved")
+        await wait_until(status_is(sessions, run_id, "completed"), seconds=40)
+    email, ticket, output = await results(sessions, run_id)
+    assert (question.context["to"], question.context["reply"]) == (email.recipient, email.body)
+    assert question.context["sources"] == ["Refunds"]
     assert (email.recipient, email.subject) == (TICKET["email"], "Re: Refund for yearly plan")
     assert "five days" in email.body
     assert (ticket.queue, output["handoff"]) == ("other", None)
+
+
+async def test_rejected_reply_is_never_sent(sessions: SessionFactory, redis: Redis) -> None:
+    tenant = uuid.uuid4().hex
+    await add_refund_article(sessions, tenant)
+    run_id = await start(sessions, tenant)
+    async with relaying(sessions, redis), running(worker(sessions, redis, scripted_model)):
+        await review(sessions, run_id, tenant, "rejected", "wrong article")
+        await wait_until(status_is(sessions, run_id, "completed"), seconds=40)
+    email, ticket, output = await results(sessions, run_id)
+    assert (email.body, ticket.queue) == (HANDOFF, "people")
+    assert output["handoff"] == "the reply was rejected: wrong article"
 
 
 async def test_question_only_another_tenant_can_answer_goes_to_a_person(
@@ -169,6 +203,7 @@ async def test_crash_mid_draft_repeats_no_finished_model_call(
         crashed.cancel()
         await asyncio.gather(crashed, return_exceptions=True)
         async with running(worker(sessions, redis, survivor, RECOVERING)):
+            await review(sessions, run_id, tenant, "approved")
             await wait_until(status_is(sessions, run_id, "completed"), seconds=40)
 
     assert asked == ["doomed"] * 3 + ["survivor"]

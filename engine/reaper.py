@@ -8,6 +8,7 @@ from sqlalchemy import Text, and_, cast, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from engine import events
+from engine.approvals import expire_overdue
 from engine.config import get_settings
 from engine.connections import SessionFactory, create_db_engine, create_session_factory
 from engine.db import OutboxMessage, Run
@@ -83,6 +84,13 @@ async def run_reaper(
                 log.warning("requeued %d stuck runs: %s", len(requeued), requeued)
         except Exception:
             log.exception("reaper pass failed")
+        try:
+            async with sessions() as session, session.begin():
+                expired = await expire_overdue(session)
+            if expired:
+                log.info("nobody answered in time for %d runs: %s", len(expired), expired)
+        except Exception:
+            log.exception("expiring approvals failed")
         await wait_or_stop(stop, interval_seconds)
 
 

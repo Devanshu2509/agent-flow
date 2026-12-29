@@ -35,6 +35,7 @@ class RunState:
     attempt: int = 0
     step_outputs: dict[str, Json] = field(default_factory=dict)
     step_records: dict[str, list[Recorded]] = field(default_factory=dict)
+    asked: set[str] = field(default_factory=set)
     last_seq: int = 0
 
     @property
@@ -63,8 +64,17 @@ class RunState:
                 self.status = "running"
             case EventType.APPROVAL_REQUESTED:
                 self.status = "waiting"
+                self.asked.add(payload["step_id"])
+                self.records(payload).append(
+                    Recorded("question", key=payload.get("question_hash", ""), done=False)
+                )
             case EventType.APPROVAL_DECIDED:
+                records = self.records(payload)
+                if not records or records[-1].kind != "question" or records[-1].done:
+                    raise ReplayError(f"ApprovalDecided at seq {event.seq} answers no question")
                 self.status = "running"
+                records[-1].value = payload
+                records[-1].done = True
             case EventType.STEP_COMPLETED:
                 self.step_outputs[payload["step_id"]] = payload.get("output", {})
                 self.step_records.pop(payload["step_id"], None)

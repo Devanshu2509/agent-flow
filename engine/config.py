@@ -34,6 +34,9 @@ class Settings(BaseSettings):
     embeddings: Literal["words", "openai"] = "words"
     http_allowed_hosts: list[str] = []
 
+    # Which tenant each API key belongs to. With none, the API refuses everything but health.
+    api_keys: dict[str, str] = Field(default={}, repr=False)
+
 
 @lru_cache
 def get_settings() -> Settings:

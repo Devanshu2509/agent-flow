@@ -15,7 +15,7 @@ from redis.exceptions import ResponseError
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from engine import events, leases
+from engine import approvals, events, leases
 from engine.config import get_settings
 from engine.connections import (
     SessionFactory,
@@ -32,7 +32,7 @@ from engine.retries import PermanentError, RetryPolicy
 from engine.runs import schedule_step
 from engine.state import RunState, replay
 from engine.tools import CallInfo, Toolbox
-from engine.workflow import Step, StepContext, StepResult, StepSource
+from engine.workflow import Pause, Step, StepContext, StepResult, StepSource
 
 log = logging.getLogger(__name__)
 
@@ -220,6 +220,10 @@ class Worker:
             await self.fail(state, message, error, retry)
             return
 
+        if isinstance(result, Pause):
+            await self.wait_for_person(state, message, result)
+            return
+
         completed = NewEvent(
             EventType.STEP_COMPLETED, {"step_id": message.step_id, "output": result.output}
         )
@@ -245,7 +249,15 @@ class Worker:
                     release=True,
                 )
 
-    async def run_step(self, step: Step, state: RunState, tenant_id: str) -> StepResult:
+    async def wait_for_person(self, state: RunState, message: StepMessage, question: Pause) -> None:
+        """Gives the run up completely. The decision schedules the step again."""
+        async with self.sessions() as session, session.begin():
+            if not await leases.renew(session, message.run_id, self.name, self.config.lease):
+                raise LeaseLost(message.run_id, self.name)
+            asked = await approvals.request(session, message.run_id, message.step_id, question)
+            await self.commit(session, state, [asked], status="waiting", release=True)
+
+    async def run_step(self, step: Step, state: RunState, tenant_id: str) -> StepResult | Pause:
         async def record(new_events: list[NewEvent]) -> None:
             async with self.sessions() as session, session.begin():
                 recorded = await self.commit(session, state, new_events, status="running")
@@ -263,7 +275,10 @@ class Worker:
 
         ctx = StepContext(state, step_id, record, run_tool, run_llm)
         timeout = step.timeout_seconds or self.config.step_timeout_seconds
-        return await asyncio.wait_for(step.fn(ctx), timeout)
+        try:
+            return await asyncio.wait_for(step.fn(ctx), timeout)
+        except Pause as question:
+            return question
 
     async def fail(
         self, state: RunState, message: StepMessage, error: Exception, policy: RetryPolicy
@@ -342,7 +357,7 @@ class Worker:
             raise LeaseLost(state.run_id, self.name)
         return await events.append(session, state.run_id, state.last_seq, new_events)
 
-    async def with_heartbeat(self, run_id: uuid.UUID, step: Awaitable[StepResult]) -> StepResult:
+    async def with_heartbeat[Result](self, run_id: uuid.UUID, step: Awaitable[Result]) -> Result:
         step_task = asyncio.ensure_future(step)
         heartbeat = asyncio.create_task(self.keep_lease(run_id))
         try:

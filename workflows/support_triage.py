@@ -1,4 +1,5 @@
 import json
+from datetime import timedelta
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -12,9 +13,10 @@ from engine.retries import RetryPolicy
 from engine.workflow import StepContext, StepResult, Workflow
 from workflows.tools import lookup_customer
 
-support_triage = Workflow("support_triage")
+support_triage = Workflow("support_triage", version=2)
 
 HANDOFF = "Thanks for writing in. A member of our team is looking at this and will reply soon."
+REVIEW_WITHIN = timedelta(hours=24)
 
 
 class Draft(BaseModel):
@@ -73,7 +75,7 @@ async def draft(ctx: StepContext) -> StepResult:
         # The customer still wrote to us, so a person takes over instead of the run failing.
         return StepResult(
             {"category": "other", "priority": "normal", "handoff": str(error)},
-            next_step="open_ticket",
+            next_step="review",
         )
 
     answer = result.answer
@@ -89,20 +91,43 @@ async def draft(ctx: StepContext) -> StepResult:
             "tokens": result.tokens,
             "cost_usd": result.cost_usd,
         },
-        next_step="open_ticket",
+        next_step="review",
     )
+
+
+@support_triage.step("review")
+async def review(ctx: StepContext) -> StepResult:
+    written = ctx.outputs["draft"]
+    handoff = written["handoff"]
+    if not handoff:
+        decision = await ctx.ask_person(
+            "Send this reply to the customer?",
+            {
+                "to": ctx.input["email"],
+                "subject": ctx.input["subject"],
+                "ticket": ctx.input["body"],
+                "reply": written["reply"],
+                "sources": written["sources"],
+            },
+            expires_after=REVIEW_WITHIN,
+        )
+        if not decision.approved:
+            handoff = f"the reply was {decision.status}"
+            if decision.comment:
+                handoff += f": {decision.comment}"
+    return StepResult({"handoff": handoff}, next_step="open_ticket")
 
 
 # The model only writes text. The steps below decide where the ticket goes and who gets the email,
 # so a ticket that talks the model into something can't change either.
 @support_triage.step("open_ticket")
 async def open_ticket(ctx: StepContext) -> StepResult:
-    written = ctx.outputs["draft"]
+    handoff = ctx.outputs["review"]["handoff"]
     ticket = await ctx.call_tool(
         create_ticket.name,
         {
             "title": ctx.input["subject"],
-            "queue": "people" if written["handoff"] else written["category"],
+            "queue": "people" if handoff else ctx.outputs["draft"]["category"],
         },
     )
     return StepResult(ticket, next_step="reply")
@@ -111,12 +136,13 @@ async def open_ticket(ctx: StepContext) -> StepResult:
 @support_triage.step("reply")
 async def reply(ctx: StepContext) -> StepResult:
     written = ctx.outputs["draft"]
+    handoff = ctx.outputs["review"]["handoff"]
     email = await ctx.call_tool(
         send_email.name,
         {
             "to": ctx.input["email"],
             "subject": f"Re: {ctx.input['subject']}",
-            "body": HANDOFF if written["handoff"] else written["reply"],
+            "body": HANDOFF if handoff else written["reply"],
         },
     )
     gold = ctx.outputs["lookup"]["tier"] == "gold"
@@ -126,6 +152,6 @@ async def reply(ctx: StepContext) -> StepResult:
             "email_id": email["email_id"],
             "category": written["category"],
             "priority": "high" if gold else written["priority"],
-            "handoff": written["handoff"],
+            "handoff": handoff,
         }
     )

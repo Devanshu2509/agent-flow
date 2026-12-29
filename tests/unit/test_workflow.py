@@ -9,6 +9,7 @@ from engine.retries import PermanentError
 from engine.state import ReplayError, RunState
 from engine.workflow import (
     NonDeterminismError,
+    Pause,
     Registry,
     RunLLM,
     RunTool,
@@ -158,3 +159,51 @@ def test_unknown_workflows_and_steps_are_permanent_failures() -> None:
         with pytest.raises(UnknownStep) as error:
             registry.step(workflow, step_id)
         assert isinstance(error.value, PermanentError)
+
+
+def answer(state: RunState, question: Pause, status: str) -> None:
+    asked = {"step_id": "a", "question_hash": question.hash}
+    apply(state, EventType.APPROVAL_REQUESTED, asked)
+    decided = {"step_id": "a", "status": status, "by": "Asha", "comment": None}
+    apply(state, EventType.APPROVAL_DECIDED, decided)
+
+
+async def test_question_pauses_even_a_step_that_catches_every_exception() -> None:
+    async def careless(ctx: StepContext) -> None:
+        with contextlib.suppress(Exception):
+            await ctx.ask_person("Send it?", {"reply": "Hello"})
+
+    with pytest.raises(Pause, match="Send it"):
+        await careless(context(started_run()))
+
+
+async def test_decision_only_counts_for_the_question_it_answered() -> None:
+    state = started_run()
+    with pytest.raises(Pause) as paused:
+        await context(state).ask_person("Send it?", {"reply": "Hello"})
+    answer(state, paused.value, "approved")
+
+    assert (await context(state).ask_person("Send it?", {"reply": "Hello"})).approved
+    with pytest.raises(NonDeterminismError):
+        await context(state).ask_person("Send it?", {"reply": "Something else"})
+
+
+async def test_only_approved_counts_as_a_yes() -> None:
+    for status in ("rejected", "expired"):
+        state = started_run()
+        answer(state, Pause("Send it?", {}, None), status)
+        assert not (await context(state).ask_person("Send it?", {})).approved
+
+
+async def test_step_can_ask_only_once() -> None:
+    state = started_run()
+    answer(state, Pause("First?", {}, None), "approved")
+    ctx = context(state)
+    await ctx.ask_person("First?", {})
+    with pytest.raises(PermanentError, match="only ask a person once"):
+        await ctx.ask_person("Second?", {})
+
+
+def test_decision_without_a_question_is_rejected() -> None:
+    with pytest.raises(ReplayError, match="answers no question"):
+        apply(started_run(), EventType.APPROVAL_DECIDED, {"step_id": "a"})

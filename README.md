@@ -4,7 +4,7 @@ AgentFlow runs long, multi-step AI agent workflows reliably. If a worker crashes
 through a run, another worker picks it up exactly where it stopped, and nothing that already
 happened is done a second time.
 
-> **Status:** the execution engine and the agent layer work. Human approvals, the full API and
+> **Status:** the execution engine, the agent layer and human approvals work. The full API and
 > the dashboard come next. See the [roadmap](#roadmap).
 
 ## The problem
@@ -51,14 +51,27 @@ The result is **at-least-once delivery with idempotent handlers**, which gives
 ## Example: support triage
 
 [`workflows/support_triage.py`](workflows/support_triage.py) looks up the customer, lets an agent
-search the help articles and draft a reply, opens a ticket and sends the email.
+search the help articles and draft a reply, waits for a person to approve it, opens a ticket and
+sends the email.
 
 The agent can only search. Code decides who gets the email, and checks that the articles the reply
-names really came up in the search. Anything doubtful goes to a person.
+names really came up in the search. Anything doubtful or rejected goes to a person.
 
 To watch it, run `make seed`, then `make relay` and `make worker` in two terminals and
-`make triage` in a third. A scripted stand-in plays the model by default, so it's free and needs
+`make triage` in a third. It shows you the reply and asks before sending. A scripted stand-in plays the model by default, so it's free and needs
 no key. For real models, set `AGENTFLOW_LLM=live` and your credentials in `.env`.
+
+### Approving over HTTP
+
+While a run waits, no worker is held. Set `AGENTFLOW_API_KEYS` in `.env`, run `make api`, and use
+these with an `X-API-Key` header, or try them at http://localhost:8000/docs:
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/approvals?status=pending` | Questions waiting for an answer |
+| POST | `/approvals/{id}` | `{"decision": "approved", "by": "Asha", "comment": "..."}` |
+
+Nobody answered within 24 hours? Then `make reaper` marks it expired, and it counts as a no.
 
 ## What it will do
 
@@ -101,7 +114,7 @@ credentials. Postgres is on port 5433 by default.
 | 0 | Project setup, schema, API skeleton, tests, CI | ✅ Done |
 | 1 | Execution engine: event store, outbox relay, workers with leases, crash recovery, retries, deterministic workflows, chaos test | ✅ Done |
 | 2 | Agents and tools: idempotent tools ✅, LLM gateway ✅, agent loop ✅, RAG ✅, `http_get` and `sql_query` tools ✅, support triage ✅ | ✅ Done |
-| 3 | Human approvals, full API with live updates, dashboard | Planned |
+| 3 | Human approvals ✅, full API with live updates, dashboard | 🚧 In progress |
 | 4 | Tracing, metrics, rate limits, evals in CI, load testing | Planned |
 | 5 | AWS deployment with Terraform, results, demo | Planned |
 
@@ -113,10 +126,10 @@ Chaos test on a laptop with 6 workers, one hard-killed every 1–3 seconds
 | Workflow | Runs completed | Workers killed | Steps re-run after a crash | Duplicate emails | Duplicate tickets | Event log gaps |
 |---|---|---|---|---|---|---|
 | `ticket_intake` | 200 / 200 | 27 | 24 of 800 | 0 | 0 | 0 |
-| `support_triage`, scripted model | 50 / 50 | 18 | 13 of 200 | 0 | 0 | 0 |
+| `support_triage`, scripted model | 50 / 50 | 27 | 13 of 250 | 0 | 0 | 0 |
 
-In the triage runs, restarted steps read 6 finished model calls back from the log instead of
-making them again.
+In the triage runs, two simulated reviewers answer every question at the same moment. Exactly one
+decision counted each time: 39 replies were approved and sent, 11 were rejected and not sent.
 
 Steps can run again after a crash, but recorded results and idempotency keys stop their side
 effects from repeating. The email and ticket tools are mocks that write to Postgres. A real
