@@ -4,7 +4,6 @@ from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from pydantic import PostgresDsn, RedisDsn
 from redis.asyncio import Redis
 from sqlalchemy import func, select, update
 
@@ -227,16 +226,6 @@ async def test_worker_that_lost_its_lease_cannot_ask(
     assert (await run_row(sessions, run_id)).status == "running"
 
 
-@pytest.fixture
-def api_settings(database_url: str, redis_url: str) -> Settings:
-    return Settings(
-        env="test",
-        database_url=PostgresDsn(database_url),
-        redis_url=RedisDsn(redis_url),
-        api_keys={"key-one": "tenant-one", "key-two": "tenant-two"},
-    )
-
-
 async def test_approvals_over_http(
     sessions: SessionFactory, redis: Redis, api_settings: Settings
 ) -> None:
@@ -267,7 +256,8 @@ async def test_approvals_over_http(
             assert client.post(url, json=yes, headers=mine).status_code == 200
             no = {"decision": "rejected", "by": "Ben"}
             refused = client.post(url, json=no, headers=mine)
-            assert (refused.status_code, "approved" in refused.json()["detail"]) == (409, True)
+            assert refused.status_code == 409
+            assert "approved" in refused.json()["error"]["message"]
 
             assert client.get("/approvals", headers=mine).json() == []
             [done] = client.get("/approvals?status=approved", headers=mine).json()

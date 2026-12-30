@@ -99,6 +99,47 @@ def test_nothing_may_follow_a_terminal_event() -> None:
         replay(RUN, events)
 
 
+def failed_while(*during: tuple[EventType, Json]) -> list[RecordedEvent]:
+    return history(
+        (EventType.RUN_CREATED, {}),
+        (EventType.STEP_SCHEDULED, {"step_id": "send", "attempt": 3}),
+        (EventType.STEP_STARTED, {"step_id": "send"}),
+        (EventType.MARKER_RECORDED, {"step_id": "send", "kind": "uuid", "value": "abc"}),
+        (EventType.TOOL_CALLED, {"step_id": "send", "tool": "mail", "idempotency_key": "k"}),
+        *during,
+        (EventType.STEP_FAILED, {"step_id": "send", "error": "no"}),
+        (EventType.RUN_FAILED, {"error": "no"}),
+        (EventType.RUN_RESUMED, {}),
+        (EventType.STEP_SCHEDULED, {"step_id": "send", "attempt": 1}),
+    )
+
+
+def test_resumed_run_keeps_what_was_recorded() -> None:
+    result = (EventType.TOOL_RESULT, {"step_id": "send", "tool": "mail", "result": {"id": 1}})
+    state = replay(RUN, failed_while(result))
+
+    assert (state.status, state.error, state.attempt) == ("running", None, 1)
+    marker, tool = state.step_records["send"]
+    assert marker.value == "abc"
+    assert (tool.done, tool.value) == (True, {"id": 1})
+
+
+def test_resumed_run_makes_the_failed_call_again_with_the_same_key() -> None:
+    refused = (EventType.TOOL_RESULT, {"step_id": "send", "tool": "mail", "error": "down"})
+    state = replay(RUN, failed_while(refused))
+
+    marker, tool = state.step_records["send"]
+    assert marker.done
+    assert (tool.done, tool.error, tool.key) == (False, None, "k")
+
+
+@pytest.mark.parametrize("last", [EventType.RUN_COMPLETED, EventType.RUN_CANCELLED])
+def test_only_a_failed_run_can_resume(last: EventType) -> None:
+    events = history((EventType.RUN_CREATED, {}), (last, {}), (EventType.RUN_RESUMED, {}))
+    with pytest.raises(ReplayError, match="RunResumed on a run that is"):
+        replay(RUN, events)
+
+
 def test_a_gap_in_seq_is_rejected() -> None:
     events = history((EventType.RUN_CREATED, {}), (EventType.STEP_SCHEDULED, {"step_id": "a"}))
     gapped = [events[0], RecordedEvent(RUN, 3, EventType.STEP_STARTED, {}, NOW)]

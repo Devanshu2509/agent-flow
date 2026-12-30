@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
+from pydantic import BaseModel
+
 from engine.events import EventType, Json, NewEvent
 from engine.retries import PermanentError, RetryPolicy
 from engine.state import Recorded, RunState
@@ -210,9 +212,10 @@ class StepSource(Protocol):
 
 
 class Workflow:
-    def __init__(self, name: str, version: int = 1) -> None:
+    def __init__(self, name: str, version: int = 1, input: type[BaseModel] | None = None) -> None:
         self.name = name
         self.version = version
+        self.input = input
         self.steps: dict[str, Step] = {}
 
     @property

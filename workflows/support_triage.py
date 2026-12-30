@@ -13,7 +13,14 @@ from engine.retries import RetryPolicy
 from engine.workflow import StepContext, StepResult, Workflow
 from workflows.tools import lookup_customer
 
-support_triage = Workflow("support_triage", version=2)
+
+class SupportTicket(BaseModel):
+    email: str = Field(min_length=3, max_length=320, description="Who wrote to us.")
+    subject: str = Field(min_length=1, max_length=300)
+    body: str = Field(min_length=1, max_length=20_000)
+
+
+support_triage = Workflow("support_triage", version=2, input=SupportTicket)
 
 HANDOFF = "Thanks for writing in. A member of our team is looking at this and will reply soon."
 REVIEW_WITHIN = timedelta(hours=24)

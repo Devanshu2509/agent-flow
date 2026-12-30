@@ -4,11 +4,13 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
+from pydantic import PostgresDsn, RedisDsn
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from testcontainers.community.postgres import PostgresContainer
 from testcontainers.community.redis import RedisContainer
 
+from engine.config import Settings
 from engine.connections import SessionFactory, create_session_factory
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -57,6 +59,16 @@ async def db_engine(database_url: str) -> AsyncIterator[AsyncEngine]:
     engine = create_async_engine(database_url)
     yield engine
     await engine.dispose()
+
+
+@pytest.fixture
+def api_settings(database_url: str, redis_url: str) -> Settings:
+    return Settings(
+        env="test",
+        database_url=PostgresDsn(database_url),
+        redis_url=RedisDsn(redis_url),
+        api_keys={"key-one": "tenant-one", "key-two": "tenant-two"},
+    )
 
 
 @pytest.fixture

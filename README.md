@@ -4,8 +4,8 @@ AgentFlow runs long, multi-step AI agent workflows reliably. If a worker crashes
 through a run, another worker picks it up exactly where it stopped, and nothing that already
 happened is done a second time.
 
-> **Status:** the execution engine, the agent layer and human approvals work. The full API and
-> the dashboard come next. See the [roadmap](#roadmap).
+> **Status:** the execution engine, the agent layer, human approvals and the API work. The
+> dashboard comes next. See the [roadmap](#roadmap).
 
 ## The problem
 
@@ -58,20 +58,42 @@ The agent can only search. Code decides who gets the email, and checks that the 
 names really came up in the search. Anything doubtful or rejected goes to a person.
 
 To watch it, run `make seed`, then `make relay` and `make worker` in two terminals and
-`make triage` in a third. It shows you the reply and asks before sending. A scripted stand-in plays the model by default, so it's free and needs
-no key. For real models, set `AGENTFLOW_LLM=live` and your credentials in `.env`.
+`make triage` in a third. It shows you the reply and asks before sending. A scripted stand-in plays
+the model by default, so it's free and needs no key. For real models, set `AGENTFLOW_LLM=live` and
+your credentials in `.env`.
 
-### Approving over HTTP
+## API
 
-While a run waits, no worker is held. Set `AGENTFLOW_API_KEYS` in `.env`, run `make api`, and use
-these with an `X-API-Key` header, or try them at http://localhost:8000/docs:
+Set `AGENTFLOW_API_KEYS` in `.env` and run `make api`. Every request needs an `X-API-Key` header, and
+the key decides which tenant's data you see. You can try it all at http://localhost:8000/docs.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/approvals?status=pending` | Questions waiting for an answer |
+| GET | `/workflows` | What can be started, and the input it needs |
+| POST | `/runs` | Start a run. Needs an `Idempotency-Key` header, so a retry can't start it twice |
+| GET | `/runs?status=failed&limit=20` | Runs, newest first, page by page |
+| GET | `/runs/{id}` | Status, steps, output, tokens and cost |
+| GET | `/runs/{id}/events` | Everything that happened |
+| GET | `/runs/{id}/stream` | The same events live, as Server-Sent Events |
+| POST | `/runs/{id}/cancel` | Stop a run |
+| POST | `/runs/{id}/replay` | Continue a failed run from the step that failed |
+| GET | `/approvals?status=pending` | Questions waiting for a person |
 | POST | `/approvals/{id}` | `{"decision": "approved", "by": "Asha", "comment": "..."}` |
+| POST | `/documents` | Add a help article for the agent to search |
 
-Nobody answered within 24 hours? Then `make reaper` marks it expired, and it counts as a no.
+```bash
+curl -X POST localhost:8000/runs -H "X-API-Key: $KEY" -H "Idempotency-Key: ticket-42" \
+  -H "Content-Type: application/json" -d '{"workflow": "support_triage", "input":
+  {"email": "asha@example.com", "subject": "Refund", "body": "When does my refund arrive?"}}'
+
+curl -N localhost:8000/runs/$RUN_ID/stream -H "X-API-Key: $KEY"
+```
+
+If the stream drops, send the last `id` you got as `Last-Event-ID` and it carries on from there.
+Errors always look like `{"error": {"code": "...", "message": "...", "details": []}}`.
+
+No worker is held while a run waits for a person. If nobody answers within 24 hours, `make reaper`
+marks the question expired, and that counts as a no.
 
 ## What it will do
 
@@ -114,7 +136,7 @@ credentials. Postgres is on port 5433 by default.
 | 0 | Project setup, schema, API skeleton, tests, CI | ✅ Done |
 | 1 | Execution engine: event store, outbox relay, workers with leases, crash recovery, retries, deterministic workflows, chaos test | ✅ Done |
 | 2 | Agents and tools: idempotent tools ✅, LLM gateway ✅, agent loop ✅, RAG ✅, `http_get` and `sql_query` tools ✅, support triage ✅ | ✅ Done |
-| 3 | Human approvals ✅, full API with live updates, dashboard | 🚧 In progress |
+| 3 | Human approvals ✅, full API with live updates ✅, dashboard | 🚧 In progress |
 | 4 | Tracing, metrics, rate limits, evals in CI, load testing | Planned |
 | 5 | AWS deployment with Terraform, results, demo | Planned |
 

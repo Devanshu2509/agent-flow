@@ -157,5 +157,9 @@ async def inbox(
     )
     if status == "pending":
         # An overdue one can't be decided any more, even if the reaper hasn't marked it yet.
-        query = query.where(or_(Approval.expires_at.is_(None), Approval.expires_at > func.now()))
+        # Neither can one whose run was cancelled.
+        query = query.where(
+            Run.status == "waiting",
+            or_(Approval.expires_at.is_(None), Approval.expires_at > func.now()),
+        )
     return list(await session.scalars(query))

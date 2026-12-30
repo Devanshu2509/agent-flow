@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from api.auth import Tenant
+from api.fields import Text
 from engine import approvals
 from engine.events import Json
 
@@ -32,8 +33,8 @@ class ApprovalOut(BaseModel):
 
 class DecisionIn(BaseModel):
     decision: approvals.Verdict
-    by: str = Field(min_length=1, max_length=200, description="Who is deciding.")
-    comment: str | None = Field(default=None, max_length=2000)
+    by: Text = Field(min_length=1, max_length=200, description="Who is deciding.")
+    comment: Text | None = Field(default=None, max_length=2000)
 
 
 @router.get("")

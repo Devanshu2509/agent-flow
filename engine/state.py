@@ -47,7 +47,10 @@ class RunState:
             raise ReplayError(f"event for run {event.run_id} applied to run {self.run_id}")
         if event.seq != self.last_seq + 1:
             raise ReplayError(f"expected seq {self.last_seq + 1}, got {event.seq}")
-        if self.finished:
+        if event.type == EventType.RUN_RESUMED:
+            if self.status != "failed":
+                raise ReplayError(f"RunResumed on a run that is {self.status}")
+        elif self.finished:
             raise ReplayError(f"{event.type} after run already {self.status}")
         if (event.type == EventType.RUN_CREATED) != (event.seq == 1):
             raise ReplayError("RunCreated must be the first event, and only the first")
@@ -102,12 +105,23 @@ class RunState:
                 self.error = payload.get("error")
             case EventType.RUN_CANCELLED:
                 self.status = "cancelled"
+            case EventType.RUN_RESUMED:
+                self.status = "running"
+                self.error = None
+                self.reopen_failed_call()
             case EventType.LLM_CALLED:
                 self.records(payload).append(
                     Recorded("llm", value=payload, key=payload["prompt_hash"])
                 )
 
         self.last_seq = event.seq
+
+    def reopen_failed_call(self) -> None:
+        """Lets a tool call that ended the run be made again, under the same idempotency key."""
+        records = self.step_records.get(self.current_step or "", [])
+        if records and records[-1].error is not None:
+            records[-1].error = None
+            records[-1].done = False
 
     def records(self, payload: Json) -> list[Recorded]:
         return self.step_records.setdefault(payload["step_id"], [])

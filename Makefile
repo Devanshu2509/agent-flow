@@ -45,7 +45,7 @@ migrate:
 	$(RUN) alembic upgrade head
 
 api:
-	$(RUN) uvicorn api.main:app --reload --port 8000
+	$(RUN) uvicorn api.main:app --reload --port 8000 --timeout-graceful-shutdown 3
 
 relay:
 	$(RUN) engine.relay

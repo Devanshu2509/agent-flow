@@ -1,7 +1,14 @@
+from pydantic import BaseModel, Field
+
 from engine.retries import RetryPolicy
 from engine.workflow import StepContext, StepResult, Workflow
 
-ticket_intake = Workflow("ticket_intake", version=2)
+
+class NewRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=320, description="Who sent the request.")
+
+
+ticket_intake = Workflow("ticket_intake", version=2, input=NewRequest)
 
 
 @ticket_intake.step("receive")

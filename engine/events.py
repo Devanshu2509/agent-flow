@@ -31,6 +31,7 @@ class EventType(StrEnum):
     RUN_COMPLETED = "RunCompleted"
     RUN_FAILED = "RunFailed"
     RUN_CANCELLED = "RunCancelled"
+    RUN_RESUMED = "RunResumed"
 
 
 @dataclass(frozen=True)
