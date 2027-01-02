@@ -1,0 +1,89 @@
+@import "tailwindcss";
+
+@theme {
+  --color-page: #191919;
+  --color-side: #1f1f1f;
+  --color-surface: #262626;
+  --color-raised: #333333;
+  --color-well: #141414;
+  --color-line: #303030;
+  --color-edge: #454545;
+
+  --color-ink: #efefef;
+  --color-soft: #cfcfcf;
+  --color-muted: #a6a6a6;
+
+  /* Text and icons. */
+  --color-cyan: #3cc8dc;
+  --color-violet: #a48cf5;
+  --color-amber: #f0ac38;
+  --color-red: #f2635f;
+  --color-rose: #f79c99;
+  --color-green: #43bd83;
+
+  /* Bars. These four stay apart for colour-blind readers too. */
+  --color-model: #1ba9bf;
+  --color-tool: #8a66f2;
+  --color-person: #d18f14;
+  --color-problem: #d93c4a;
+  --color-done: #e6e6e6;
+  --color-start: #8f8f8f;
+  --color-other: #5c5c5c;
+  --color-step: #5f7f86;
+
+  --font-sans: var(--font-geist-sans), system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, Consolas, monospace;
+}
+
+@layer base {
+  html {
+    color-scheme: dark;
+    scrollbar-color: #454545 transparent;
+  }
+  body {
+    @apply bg-page text-[13.5px] leading-normal text-ink antialiased;
+  }
+  button:not(:disabled),
+  summary {
+    cursor: pointer;
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-cyan);
+    outline-offset: 2px;
+  }
+  kbd {
+    @apply rounded border border-edge bg-surface px-1.5 font-mono text-[11.5px] leading-[17px] font-medium text-muted;
+  }
+}
+
+@utility card {
+  @apply rounded-[10px] border border-[#383838] bg-surface;
+}
+
+@utility field {
+  @apply w-full rounded-[7px] border border-edge bg-page px-3 py-2 text-ink placeholder:text-muted;
+}
+
+@utility button {
+  @apply inline-flex h-[34px] items-center justify-center gap-2 rounded-[7px] border border-edge bg-[#2a2a2a] px-3.5 font-medium whitespace-nowrap hover:bg-raised disabled:pointer-events-none disabled:opacity-50 max-md:h-10;
+}
+
+@utility button-main {
+  @apply border-ink bg-ink font-semibold text-page hover:bg-white;
+  & kbd {
+    @apply border-page/35 bg-transparent text-page;
+  }
+}
+
+@utility number {
+  @apply font-mono tracking-tight tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

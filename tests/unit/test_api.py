@@ -3,6 +3,7 @@ from fastapi.testclient import TestClient
 
 from api.fields import storable
 from api.main import create_app
+from api.overview import shorten
 from tests.unit.test_health import unreachable_settings
 
 
@@ -60,9 +61,18 @@ def test_docs_describe_the_whole_api() -> None:
     paths = create_app(unreachable_settings()).openapi()["paths"]
     assert {path for path in paths if path.startswith("/runs")} == {
         "/runs",
+        "/runs/search",
+        "/runs/summary",
         "/runs/{run_id}",
         "/runs/{run_id}/events",
         "/runs/{run_id}/stream",
         "/runs/{run_id}/cancel",
         "/runs/{run_id}/replay",
     }
+
+
+def test_lists_cut_long_texts_wherever_they_are() -> None:
+    long = "x" * 5000
+    cut = shorten({"body": long, "more": [{"text": long}], "n": 1, "short": "hi"})
+    assert cut["body"] == cut["more"][0]["text"] == "x" * 300 + "…"
+    assert (cut["n"], cut["short"], shorten(None)) == (1, "hi", None)

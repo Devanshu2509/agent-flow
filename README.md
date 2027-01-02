@@ -4,8 +4,8 @@ AgentFlow runs long, multi-step AI agent workflows reliably. If a worker crashes
 through a run, another worker picks it up exactly where it stopped, and nothing that already
 happened is done a second time.
 
-> **Status:** the execution engine, the agent layer, human approvals and the API work. The
-> dashboard comes next. See the [roadmap](#roadmap).
+> **Status:** the execution engine, the agent layer, human approvals, the API and the
+> dashboard work. See the [roadmap](#roadmap).
 
 ## The problem
 
@@ -72,6 +72,8 @@ the key decides which tenant's data you see. You can try it all at http://localh
 | GET | `/workflows` | What can be started, and the input it needs |
 | POST | `/runs` | Start a run. Needs an `Idempotency-Key` header, so a retry can't start it twice |
 | GET | `/runs?status=failed&limit=20` | Runs, newest first, page by page |
+| GET | `/runs/summary` | Totals of the last 24 hours, and how many runs there are |
+| GET | `/runs/search?q=refund` | Runs whose input mentions these words |
 | GET | `/runs/{id}` | Status, steps, output, tokens and cost |
 | GET | `/runs/{id}/events` | Everything that happened |
 | GET | `/runs/{id}/stream` | The same events live, as Server-Sent Events |
@@ -95,6 +97,27 @@ Errors always look like `{"error": {"code": "...", "message": "...", "details": 
 No worker is held while a run waits for a person. If nobody answers within 24 hours, `make reaper`
 marks the question expired, and that counts as a no.
 
+## Dashboard
+
+- **Runs:** what each run is about, how it is doing and what it cost, with its history as a strip of
+  bars. Whatever needs a person is next to it, ready to answer.
+- **A run:** a live timeline of every step, model call and tool call, including the moment one worker
+  dies and another takes over. Step back to any event to see what was finished, what had been spent and
+  what would happen if it crashed right there.
+- **Approvals:** the reply next to the articles it is based on. `J` and `K` move, `Ctrl+Enter` approves.
+- **`Ctrl+K`** finds a run by any word in its input.
+
+You need Node 20.9 or newer and [pnpm](https://pnpm.io). Copy `dashboard/.env.example` to
+`dashboard/.env.local`, put one of your API keys in it, and with `make api`, `make relay` and
+`make worker` running:
+
+```bash
+make dashboard    # http://localhost:3000
+```
+
+The key stays on the dashboard's server and never reaches the browser. There is no login yet, so it
+only answers on the computer it runs on.
+
 ## What it will do
 
 - Define a workflow as steps: LLM calls, tool calls, human approvals and timed waits
@@ -109,8 +132,9 @@ marks the question expired, and that counts as a no.
 ## Tech stack
 
 Python 3.12, FastAPI, SQLAlchemy 2 (async), PostgreSQL 16 with pgvector, Redis 7 Streams,
-Alembic, pytest with Testcontainers, and GitHub Actions. Later phases add a Next.js dashboard,
-OpenTelemetry, Prometheus, Grafana, k6, and Terraform on AWS.
+Alembic, pytest with Testcontainers, and GitHub Actions. The dashboard is Next.js, TypeScript,
+Tailwind and TanStack Query. Later phases add OpenTelemetry, Prometheus, Grafana, k6, and Terraform
+on AWS.
 
 Design decisions are recorded in [docs/decisions/](docs/decisions/).
 
@@ -136,7 +160,7 @@ credentials. Postgres is on port 5433 by default.
 | 0 | Project setup, schema, API skeleton, tests, CI | ✅ Done |
 | 1 | Execution engine: event store, outbox relay, workers with leases, crash recovery, retries, deterministic workflows, chaos test | ✅ Done |
 | 2 | Agents and tools: idempotent tools ✅, LLM gateway ✅, agent loop ✅, RAG ✅, `http_get` and `sql_query` tools ✅, support triage ✅ | ✅ Done |
-| 3 | Human approvals ✅, full API with live updates ✅, dashboard | 🚧 In progress |
+| 3 | Human approvals ✅, full API with live updates ✅, dashboard ✅, research workflow | 🚧 In progress |
 | 4 | Tracing, metrics, rate limits, evals in CI, load testing | Planned |
 | 5 | AWS deployment with Terraform, results, demo | Planned |
 

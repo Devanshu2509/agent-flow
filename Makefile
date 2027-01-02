@@ -1,8 +1,9 @@
 UV ?= uv
 RUN := $(UV) run python -m
+WEB := pnpm --dir dashboard
 
 .DEFAULT_GOAL := help
-.PHONY: help install up down reset logs migrate api relay reaper worker lint format test test-unit test-integration chaos seed triage load evals
+.PHONY: help install up down reset logs migrate api relay reaper worker dashboard lint format test test-unit test-integration test-dashboard chaos seed triage load evals
 
 help:
 	@printf '  %-18s %s\n' \
@@ -16,11 +17,13 @@ help:
 		relay "run the outbox relay (outbox table -> Redis)" \
 		reaper "requeue runs whose worker died or whose message got lost" \
 		worker "run a worker for the workflows in workflows/" \
+		dashboard "run the dashboard on port 3000 (needs Node, pnpm and make api)" \
 		lint "ruff, format check, mypy" \
 		format "auto-format and auto-fix" \
 		test "all tests" \
 		test-unit "unit tests only, no Docker needed" \
 		test-integration "integration tests with Testcontainers" \
+		test-dashboard "lint, types and tests of the dashboard" \
 		seed "load the sample help articles (needs make up)" \
 		triage "send one support ticket through the agent (needs seed, relay, worker)" \
 		chaos "kill workers at random during 50 runs and check them (needs make up)"
@@ -56,6 +59,10 @@ reaper:
 worker:
 	$(RUN) engine.worker
 
+dashboard:
+	$(WEB) install
+	$(WEB) dev
+
 lint:
 	$(RUN) ruff check .
 	$(RUN) ruff format --check .
@@ -73,6 +80,12 @@ test-unit:
 
 test-integration:
 	$(RUN) pytest tests/integration
+
+test-dashboard:
+	$(WEB) install
+	$(WEB) lint
+	$(WEB) types
+	$(WEB) test
 
 chaos:
 	$(RUN) scripts.chaos

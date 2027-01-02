@@ -3,6 +3,7 @@ import json
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -15,10 +16,14 @@ from agents.rag.embed import WordHash
 from agents.rag.store import search
 from api.main import create_app
 from api.routes import runs as run_routes
+from engine import events
 from engine.config import Settings
 from engine.connections import SessionFactory
+from engine.db import Event
+from engine.events import EventType, NewEvent
 from engine.worker import Worker, WorkerConfig
 from engine.workflow import Registry, StepContext, StepResult, Workflow
+from tests.integration.factories import create_run
 from tests.integration.helpers import relaying, running
 
 MINE = {"X-API-Key": "key-one"}
@@ -164,6 +169,117 @@ async def test_listing_page_by_page(api: httpx.AsyncClient) -> None:
     for wrong in ("nonsense", "////", "MjAyNg=="):
         assert (await api.get("/runs", params={"cursor": wrong})).status_code == 400
     assert (await api.get("/runs", params={"workflow": "a\x00"})).status_code == 422
+
+
+async def test_listed_runs_say_what_happened(
+    api: httpx.AsyncClient, sessions: SessionFactory
+) -> None:
+    async def add(run_id: str, *more: tuple[EventType, dict[str, Any]]) -> None:
+        async with sessions() as session, session.begin():
+            seq = await events.last_seq(session, uuid.UUID(run_id))
+            await events.append(
+                session, uuid.UUID(run_id), seq, [NewEvent(kind, payload) for kind, payload in more]
+            )
+
+    def asked_model(cost: float | None) -> tuple[EventType, dict[str, Any]]:
+        return EventType.LLM_CALLED, {"step_id": "greet", "cost_usd": cost}
+
+    priced, unpriced = [(await start(api, name)).json()["id"] for name in ("Priced", "x" * 400)]
+    failure = {"step_id": "greet", "attempt": 1, "error": "crm timed out"}
+    await add(priced, asked_model(0.01), (EventType.STEP_FAILED, failure), asked_model(0.002))
+    await add(unpriced, asked_model(0.01), asked_model(None))
+
+    newest = (await api.get("/runs", params={"limit": 2})).json()["runs"]
+    assert [run["id"] for run in newest] == [unpriced, priced]
+    assert newest[0]["input"]["name"] == "x" * 300 + "…"
+    assert [run["cost_usd"] for run in newest] == [None, 0.012]
+    assert [(event["type"], event["failed"]) for event in newest[1]["trail"]] == [
+        ("RunCreated", False),
+        ("StepScheduled", False),
+        ("LLMCalled", False),
+        ("StepFailed", True),
+        ("LLMCalled", False),
+    ]
+    # It is still going, so an earlier failure isn't why it ended.
+    assert newest[1]["error"] is None
+
+
+async def test_searching_runs(api: httpx.AsyncClient) -> None:
+    mark = uuid.uuid4().hex[:12]
+    first = (await start(api, f"Asha Rao {mark}")).json()["id"]
+    second = (await start(api, f"100% {mark}_b")).json()["id"]
+
+    async def found(text: str, headers: dict[str, str] = MINE) -> list[str]:
+        answer = await api.get("/runs/search", params={"q": text}, headers=headers)
+        assert answer.status_code == 200
+        return [run["id"] for run in answer.json()]
+
+    assert await found(mark.upper()) == [second, first]
+    assert await found(f"rao {mark}") == [first]
+    assert await found(f"rao 100% {mark}") == []
+    # These mean something to LIKE, but not to the person typing.
+    assert await found(f"{mark}_") == [second]
+    assert await found(f"% {mark}") == [second]
+    assert await found(first[:13].upper()) == [first]
+    assert await found(mark, THEIRS) == []
+    for wrong in ("", "x" * 101, "a\x00"):
+        assert (await api.get("/runs/search", params={"q": wrong})).status_code == 422
+
+
+async def test_summary_counts_the_last_day(
+    api_settings: Settings, sessions: SessionFactory
+) -> None:
+    tenant = f"tenant-{uuid.uuid4().hex}"
+    now = datetime.now(UTC)
+    # Status, hours since it started, seconds it took and what its model call cost.
+    past: list[tuple[str, float, int, float | None]] = [
+        ("completed", 0.2, 10, 0.01),
+        ("completed", 5.5, 20, 0.02),
+        ("completed", 23.9, 90, None),
+        ("failed", 5.2, 500, None),
+        ("completed", 30, 9000, 5.0),
+    ]
+    async with sessions() as session, session.begin():
+        for status, hours, seconds, cost in past:
+            run = await create_run(session, tenant)
+            run.status = status
+            run.created_at = now - timedelta(hours=hours)
+            run.updated_at = run.created_at + timedelta(seconds=seconds)
+            if cost is not None:
+                session.add(
+                    Event(run_id=run.id, seq=1, type="LLMCalled", payload={"cost_usd": cost})
+                )
+
+    settings = api_settings.model_copy(update={"api_keys": {"key": tenant}})
+    app = create_app(settings, Registry(hello))
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://test", headers={"X-API-Key": "key"}
+        ) as client,
+    ):
+        summary = (await client.get("/runs/summary")).json()
+        [name, *_] = summary["by_workflow"]
+        one = (await client.get("/runs/summary", params={"workflow": name})).json()
+
+        async with sessions() as session, session.begin():
+            run = await create_run(session, tenant)
+            session.add(Event(run_id=run.id, seq=1, type="LLMCalled", payload={"cost_usd": None}))
+        unpriced = (await client.get("/runs/summary")).json()["last_day"]
+
+    day = summary["last_day"]
+    assert (day["started"], day["completed"], day["cost_usd"]) == (4, 3, 0.03)
+    assert day["typical_seconds"] == 20
+    assert {hour: count for hour, count in enumerate(day["hourly"]) if count} == {
+        0: 1,
+        18: 2,
+        23: 1,
+    }
+    assert summary["by_status"] == {"completed": 4, "failed": 1}
+    assert list(summary["by_workflow"].values()) == [1] * 5
+    assert sum(one["by_status"].values()) == 1
+    assert len(one["by_workflow"]) == 5
+    assert (unpriced["started"], unpriced["cost_usd"]) == (5, None)
 
 
 async def test_stream_is_live_and_survives_a_dropped_connection(

@@ -11,6 +11,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api import overview
 from api.auth import Tenant
 from api.errors import InvalidInput
 from api.fields import Input, Text
@@ -26,6 +27,7 @@ router = APIRouter(prefix="/runs", tags=["runs"])
 ENDINGS = {EventType.RUN_COMPLETED, EventType.RUN_FAILED, EventType.RUN_CANCELLED}
 POLL_SECONDS = 0.5
 PING_SECONDS = 15.0
+LONGEST_TRAIL = 100
 
 Action = Callable[[AsyncSession, uuid.UUID, str], Awaitable[None]]
 Seq = Annotated[int, Field(ge=0, le=2**31 - 1)]
@@ -68,9 +70,41 @@ class RunOut(RunBrief):
     cost_usd: float | None
 
 
+class TrailEventOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    type: EventType
+    step_id: str | None
+    failed: bool
+
+
+class RunListed(RunBrief):
+    input: Json = Field(description="Long texts are cut short. The run itself has all of it.")
+    output: Json | None = Field(description="Long texts are cut short here too.")
+    error: str | None
+    cost_usd: float | None
+    trail: list[TrailEventOut] = Field(description="The run's latest events, oldest first.")
+
+
 class RunPage(BaseModel):
-    runs: list[RunBrief]
+    runs: list[RunListed]
     next_cursor: str | None
+
+
+class TotalsOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    started: int
+    completed: int
+    typical_seconds: float | None = Field(description="The median of the completed runs.")
+    cost_usd: float | None = Field(description="Null when a model call has no known price.")
+    hourly: list[int] = Field(description="Runs started in each hour, oldest first.")
+
+
+class SummaryOut(BaseModel):
+    last_day: TotalsOut
+    by_status: dict[RunStatus, int]
+    by_workflow: dict[str, int]
 
 
 class EventOut(BaseModel):
@@ -94,6 +128,24 @@ def brief(run: Run, workflow: Workflow) -> RunBrief:
             "updated_at": run.updated_at,
         }
     )
+
+
+async def listed(session: AsyncSession, found: list[tuple[Run, Workflow]]) -> list[RunListed]:
+    trails = await overview.trails(session, [run.id for run, _ in found])
+    return [
+        RunListed(
+            **brief(run, workflow).model_dump(),
+            input=overview.shorten(run.input),
+            output=overview.shorten(run.output),
+            error=trails[run.id].error if run.status == "failed" else None,
+            cost_usd=trails[run.id].cost_usd,
+            trail=[
+                TrailEventOut.model_validate(event)
+                for event in trails[run.id].events[-LONGEST_TRAIL:]
+            ],
+        )
+        for run, workflow in found
+    ]
 
 
 async def describe(sessions: SessionFactory, run_id: uuid.UUID, tenant: str) -> RunOut:
@@ -189,8 +241,34 @@ async def list_runs(
         found = await runs.list_runs(
             session, tenant, status=status, workflow=workflow, after=after, limit=limit + 1
         )
-    page = [brief(run, its_workflow) for run, its_workflow in found[:limit]]
+        page = await listed(session, found[:limit])
     return RunPage(runs=page, next_cursor=to_cursor(page[-1]) if len(found) > limit else None)
+
+
+@router.get("/summary")
+async def summary(request: Request, tenant: Tenant, workflow: Text | None = None) -> SummaryOut:
+    """Totals of the last 24 hours, and how many runs there are of each kind."""
+    async with request.app.state.sessions() as session:
+        return SummaryOut.model_validate(
+            {
+                "last_day": await overview.last_day(session, tenant, workflow),
+                "by_status": await overview.count_by_status(session, tenant, workflow),
+                "by_workflow": await overview.count_by_workflow(session, tenant),
+            }
+        )
+
+
+@router.get("/search")
+async def search(
+    request: Request,
+    tenant: Tenant,
+    q: Annotated[Text, Query(min_length=1, max_length=100)],
+    limit: Annotated[int, Query(ge=1, le=20)] = 8,
+) -> list[RunListed]:
+    """Looks for every word in the runs' inputs. The start of a run's id works too."""
+    async with request.app.state.sessions() as session:
+        found = await overview.search_runs(session, tenant, q.split(), limit)
+        return await listed(session, found)
 
 
 @router.get("/{run_id}")
